@@ -17,7 +17,15 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses
 from html.parser import HTMLParser
-from typing import Any
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, Literal
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+import requests
+from icalendar import Calendar, Event
+from pydantic import AwareDatetime, BaseModel, ConfigDict, field_validator
 
 from fastmcp import FastMCP
 
@@ -217,6 +225,10 @@ def email_read_message(uid: str) -> str:
 @mcp.tool
 def email_send_message(to: str, subject: str, body: str) -> str:
     """Отправить письмо через SMTP. Инструмент имеет внешний эффект — вызывайте только по явному запросу пользователя."""
+    return _send_email(to, subject, body)
+
+
+def _send_email(to: str, subject: str, body: str, calendar: bytes | None = None) -> str:
     cfg = _mail_settings()
     recipients = [address for _name, address in getaddresses([to]) if address]
     if not recipients or any("@" not in address for address in recipients):
@@ -231,6 +243,11 @@ def email_send_message(to: str, subject: str, body: str) -> str:
     message["To"] = ", ".join(recipients)
     message["Subject"] = subject
     message.set_content(body)
+    if calendar is not None:
+        message.add_attachment(
+            calendar, maintype="text", subtype="calendar",
+            filename="event.ics", params={"charset": "utf-8"},
+        )
 
     try:
         if cfg["smtp_port"] == 465:
@@ -249,6 +266,102 @@ def email_send_message(to: str, subject: str, body: str) -> str:
         raise RuntimeError(f"Не удалось отправить письмо через SMTP: {type(exc).__name__}: {exc}") from None
 
     return _json({"sent": True, "to": recipients, "subject": subject})
+
+
+class CalendarTask(BaseModel):
+    """Задача из docs/contracts.md. Неизвестные поля можно оставить null."""
+
+    model_config = ConfigDict(extra="forbid")
+    source_message_id: str | None = None
+    title: str | None = None
+    course: str | None = None
+    task_type: Literal["exam", "laboratory", "homework", "consultation", "other"] | None = None
+    description: str | None = None
+    deadline_at: AwareDatetime | None = None
+    event_start_at: AwareDatetime | None = None
+    event_end_at: AwareDatetime | None = None
+    status: Literal["open", "done"] | None = None
+
+    @field_validator("deadline_at", "event_start_at", "event_end_at", mode="before")
+    @classmethod
+    def check_iso(cls, value: Any) -> Any:
+        if value is not None and not isinstance(value, datetime):
+            if not isinstance(value, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]", value):
+                raise ValueError("Укажите дату и время в ISO 8601 с часовым поясом.")
+        return value
+
+
+def _calendar_bytes(task: CalendarTask) -> bytes:
+    start, end = task.event_start_at, task.event_end_at
+    if end and (not start or end <= start):
+        raise ValueError("Для event_end_at нужен более ранний event_start_at.")
+    if not start and not task.deadline_at:
+        raise ValueError("Уточните у пользователя event_start_at или deadline_at.")
+
+    calendar = Calendar()
+    calendar.add("prodid", "-//UniFlow//Meetings MCP//RU")
+    calendar.add("version", "2.0")
+    stamp = datetime.now(timezone.utc)
+    title = (task.title or "").strip() or task.course or "Событие"
+    details = "\n".join(filter(None, [task.course, task.description]))
+    for kind, when in (("event", start), ("deadline", task.deadline_at)):
+        if when is None:
+            continue
+        event = Event()
+        utc = when.astimezone(timezone.utc)
+        key = _json(["uniflow", task.source_message_id, kind, title, utc.isoformat()])
+        uid = uuid5(NAMESPACE_URL, key) if task.source_message_id else uuid4()
+        event.add("uid", f"{uid}@uniflow")
+        event.add("dtstamp", stamp)
+        event.add("dtstart", utc)
+        if kind == "event" and end:
+            event.add("dtend", end.astimezone(timezone.utc))
+        event.add("summary", title if kind == "event" else f"Дедлайн: {title}")
+        if details:
+            event.add("description", details)
+        calendar.add_component(event)
+    return calendar.to_ical()
+
+
+@mcp.tool
+def calendar_create_ics(task: CalendarTask) -> str:
+    """Сохранить .ics без отправки. Событие и дедлайн дают отдельные записи. Даты ISO 8601 с часовым поясом."""
+    content = _calendar_bytes(task)
+    directory = Path.home() / ".hermes" / "calendars"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=directory, suffix=".ics", prefix="event-", delete=False) as file:
+        file.write(content)
+    return _json({"path": file.name, "size_bytes": len(content)})
+
+
+@mcp.tool
+def calendar_send_ics(task: CalendarTask, channel: Literal["telegram", "email"], to: str) -> str:
+    """Создать и отправить .ics только по явному запросу пользователя. to — разрешённый Telegram user ID или email. Даты ISO 8601 с часовым поясом."""
+    content = _calendar_bytes(task)
+    if channel == "email":
+        subject = " ".join((task.title or task.course or "").split()) or "Календарь"
+        return _send_email(to, subject, "Календарный файл во вложении.", content)
+
+    allowed = re.split(r"[,\s]+", _required_env("TELEGRAM_ALLOWED_USERS"))
+    if not re.fullmatch(r"[0-9]+", to) or to not in allowed:
+        raise ValueError("Укажите Telegram ID из TELEGRAM_ALLOWED_USERS.")
+    token = _required_env("TELEGRAM_BOT_TOKEN")
+    try:
+        response = requests.post(
+            f"https://api.telegram.org/bot{token}/sendDocument",
+            data={"chat_id": to},
+            files={"document": ("event.ics", content, "text/calendar")},
+            timeout=30,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except (requests.RequestException, ValueError):
+        # Ошибки requests могут содержать URL с токеном.
+        raise RuntimeError("Не удалось подтвердить отправку файла в Telegram.") from None
+    if not result.get("ok"):
+        raise RuntimeError("Telegram отклонил отправку файла.")
+    return _json({"sent": True, "to": to, "message_id": result["result"]["message_id"]})
 
 
 if __name__ == "__main__":
