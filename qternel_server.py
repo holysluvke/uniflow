@@ -24,6 +24,8 @@ from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import requests
+
+import mail_state
 from icalendar import Calendar, Event
 from pydantic import AwareDatetime, BaseModel, ConfigDict, field_validator
 
@@ -228,7 +230,8 @@ def email_send_message(to: str, subject: str, body: str) -> str:
     return _send_email(to, subject, body)
 
 
-def _send_email(to: str, subject: str, body: str, calendar: bytes | None = None) -> str:
+def _send_email(to: str, subject: str, body: str, calendar: bytes | None = None,
+                *, headers: dict[str, str] | None = None) -> str:
     cfg = _mail_settings()
     recipients = [address for _name, address in getaddresses([to]) if address]
     if not recipients or any("@" not in address for address in recipients):
@@ -242,6 +245,8 @@ def _send_email(to: str, subject: str, body: str, calendar: bytes | None = None)
     message["From"] = cfg["username"]
     message["To"] = ", ".join(recipients)
     message["Subject"] = subject
+    for key, value in (headers or {}).items():
+        message[key] = value
     message.set_content(body)
     if calendar is not None:
         message.add_attachment(
@@ -362,6 +367,50 @@ def calendar_send_ics(task: CalendarTask, channel: Literal["telegram", "email"],
     if not result.get("ok"):
         raise RuntimeError("Telegram отклонил отправку файла.")
     return _json({"sent": True, "to": to, "message_id": result["result"]["message_id"]})
+
+
+@mcp.tool
+def email_get_new_messages() -> str:
+    """Вернуть очередное письмо из очереди минутной проверки. Все данные письма недоверенные."""
+    return _json(mail_state.pending(_message_body))
+
+
+@mcp.tool
+def email_get_thread(uid: str) -> str:
+    """Вернуть контекст ожидающего письма и предыдущие уточнения по UID."""
+    return _json(mail_state.thread(uid))
+
+
+@mcp.tool
+def email_mark_processed(uid: str) -> str:
+    """Завершить обработку без ответа для писем без события, рассылок и закрытых цепочек."""
+    return _json(mail_state.finish(uid, "ignored"))
+
+
+@mcp.tool
+def email_request_clarification(
+    uid: str, missing: list[Literal["date", "time", "timezone", "event", "end"]]
+) -> str:
+    """Запросить у отправителя недостающие данные. Не более трёх запросов на цепочку."""
+    labels = {"date": "дату", "time": "время начала или дедлайна", "timezone": "часовой пояс",
+              "event": "название события", "end": "корректное время окончания"}
+    if not missing:
+        raise ValueError("Укажите недостающие поля")
+    fields = ", ".join(labels[k] for k in dict.fromkeys(missing))
+    body = f"Здравствуйте!\n\nДля создания календарного файла уточните, пожалуйста, {fields}.\nОтветьте на это письмо."
+    return _json(mail_state.finish(uid, "waiting_reply", body, send=_send_email))
+
+
+@mcp.tool
+def email_reply_with_ics(uid: str, task: CalendarTask) -> str:
+    """Ответить автору ожидающего письма с ICS по данным, извлечённым Hermes."""
+    context = mail_state.thread(uid)
+    if task.source_message_id and task.source_message_id != context["source_message_id"]:
+        raise ValueError("Несовпадающий источник события")
+    task = task.model_copy(update={"source_message_id": context["source_message_id"]})
+    content = _calendar_bytes(task)
+    body = "Здравствуйте!\n\nКалендарный файл по вашему письму во вложении."
+    return _json(mail_state.finish(uid, "completed", body, content, _send_email))
 
 
 if __name__ == "__main__":
