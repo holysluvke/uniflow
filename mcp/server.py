@@ -1,21 +1,16 @@
 import imaplib
 import email
 import os
-
+import sys
 from email.header import decode_header
 from email.utils import parseaddr
 from dotenv import load_dotenv
-
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
-
 from mcp.server import MCPServer
-
 import requests
 
-
-# Путь к базе данных
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_DIR = BASE_DIR / "data"
 DB_PATH = DB_DIR / "uniflow.db"
@@ -32,36 +27,20 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 TELEGRAM_API = "https://api.telegram.org"
 
+SRC_DIR = BASE_DIR / "src"
+sys.path.insert(0, str(SRC_DIR))
+
+import database
+import service
+
+
+
 mcp = MCPServer(
     name="uniflow",
     version="1.0.0",
     instructions="MCP-сервер учебного проекта UniFlow."
 )
 
-
-def get_connection():
-    """Создаёт подключение к SQLite."""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_database():
-    """Создаёт таблицу задач, если её ещё нет."""
-    DB_DIR.mkdir(parents=True, exist_ok=True)
-
-    with get_connection() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                course TEXT,
-                description TEXT,
-                deadline_at TEXT,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL
-            )
-        """)
 
 
 @mcp.tool()
@@ -79,81 +58,33 @@ def add_task(
 ) -> dict:
     """Добавляет учебную задачу в SQLite."""
 
-    if not title.strip():
-        return {"success": False, "error": "Название задачи не может быть пустым."}
-
-    created_at = datetime.now(timezone.utc).isoformat()
-
-    with get_connection() as conn:
-        cursor = conn.execute("""
-            INSERT INTO tasks (
-                title, course, description, deadline_at, created_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-        """, (title, course, description, deadline_at, created_at))
-
-        task_id = cursor.lastrowid
-
-    return {
-        "success": True,
-        "task_id": task_id,
-        "message": f"Задача '{title}' добавлена."
-    }
+    return service.add_task(
+        title=title,
+        course=course,
+        description=description,
+        deadline_at=deadline_at
+    )
 
 
 @mcp.tool()
-def list_tasks(status: str = "all") -> list:
-    """Возвращает задачи. Можно фильтровать по статусу."""
+def list_tasks(status: str = "all") -> list | dict:
+    """Возвращает список задач с фильтрацией по статусу."""
 
-    with get_connection() as conn:
-        if status == "all":
-            rows = conn.execute("""
-                SELECT * FROM tasks ORDER BY id DESC
-            """).fetchall()
-        else:
-            rows = conn.execute("""
-                SELECT * FROM tasks
-                WHERE status = ?
-                ORDER BY id DESC
-            """, (status,)).fetchall()
-
-    return [dict(row) for row in rows]
+    return service.list_tasks(status)
 
 
 @mcp.tool()
 def get_task(task_id: int) -> dict:
-    """Возвращает одну задачу по её ID."""
+    """Получает задачу по её ID."""
 
-    with get_connection() as conn:
-        row = conn.execute("""
-            SELECT * FROM tasks WHERE id = ?
-        """, (task_id,)).fetchone()
-
-    if row is None:
-        return {"success": False, "error": "Задача не найдена."}
-
-    return dict(row)
+    return service.get_task(task_id)
 
 
 @mcp.tool()
 def complete_task(task_id: int) -> dict:
     """Отмечает задачу выполненной."""
 
-    with get_connection() as conn:
-        cursor = conn.execute("""
-            UPDATE tasks
-            SET status = 'done'
-            WHERE id = ?
-        """, (task_id,))
-
-        if cursor.rowcount == 0:
-            return {"success": False, "error": "Задача не найдена."}
-
-    return {
-        "success": True,
-        "message": f"Задача {task_id} отмечена выполненной."
-    }
-
+    return service.complete_task(task_id)
 
 
 def connect_to_mail():
@@ -409,5 +340,5 @@ def send_message(text: str, chat_id: str = "") -> dict:
 
 
 if __name__ == "__main__":
-    init_database()
+    database.init_database()
     mcp.run(transport="stdio")
