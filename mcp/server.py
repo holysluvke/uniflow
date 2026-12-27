@@ -93,62 +93,6 @@ def save_email_tasks(uid: str, tasks: list[dict]) -> dict:
     return service.save_email_tasks(uid, tasks)
 
 
-def connect_to_mail():
-    """Подключается к Яндекс.Почте через IMAP."""
-
-    if not YANDEX_EMAIL or not YANDEX_APP_PASSWORD:
-        raise ValueError("Не заданы настройки Яндекс.Почты в .env")
-
-    mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
-    mail.login(YANDEX_EMAIL, YANDEX_APP_PASSWORD)
-
-    return mail
-
-
-def decode_mime_header(value):
-    """Декодирует тему и другие MIME-заголовки."""
-
-    if not value:
-        return ""
-
-    decoded_parts = decode_header(value)
-    result = []
-
-    for part, charset in decoded_parts:
-        if isinstance(part, bytes):
-            result.append(
-                part.decode(charset or "utf-8", errors="replace")
-            )
-        else:
-            result.append(part)
-
-    return "".join(result)
-
-
-def extract_email_body(message):
-    """Извлекает текстовую часть письма."""
-
-    parts = message.walk() if message.is_multipart() else [message]
-
-    for part in parts:
-        if part.get_content_type() != "text/plain":
-            continue
-
-        if part.get_content_disposition() == "attachment":
-            continue
-
-        payload = part.get_payload(decode=True)
-
-        if payload is None:
-            continue
-
-        charset = part.get_content_charset() or "utf-8"
-
-        return payload.decode(charset, errors="replace")
-
-    return "Текстовая версия письма отсутствует."
-
-
 @mcp.tool()
 def list_unread_emails(limit: int = 10) -> dict:
     """Возвращает список последних непрочитанных писем."""
