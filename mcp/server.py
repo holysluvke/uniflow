@@ -87,6 +87,12 @@ def complete_task(task_id: int) -> dict:
     return service.complete_task(task_id)
 
 
+@mcp.tool()
+def save_email_tasks(uid: str, tasks: list[dict]) -> dict:
+    """Сохраняет задачи, извлечённые из письма."""
+    return service.save_email_tasks(uid, tasks)
+
+
 def connect_to_mail():
     """Подключается к Яндекс.Почте через IMAP."""
 
@@ -264,7 +270,6 @@ def get_email(uid: str) -> dict:
                 mail.logout()
             except Exception:
                 pass
-
 
 
 

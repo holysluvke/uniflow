@@ -96,3 +96,65 @@ def complete_task(task_id: int) -> dict:
         "success": True,
         "message": f"Задача {task_id} отмечена выполненной."
     }
+
+
+
+def save_email_tasks(uid: str, tasks: list[dict]) -> dict:
+    """Проверяет и сохраняет задачи, извлечённые из письма."""
+
+    if not uid or not uid.isdigit():
+        return {
+            "success": False,
+            "error": "UID письма должен быть положительным числом."
+        }
+
+    if not isinstance(tasks, list):
+        return {
+            "success": False,
+            "error": "Задачи должны передаваться списком."
+        }
+
+    normalized_tasks = []
+
+    for index, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            return {
+                "success": False,
+                "error": f"Задача №{index + 1} должна быть объектом."
+            }
+
+        title = task.get("title")
+
+        if not isinstance(title, str) or not title.strip():
+            return {
+                "success": False,
+                "error": f"У задачи №{index + 1} отсутствует название."
+            }
+
+        course = task.get("course", "")
+        description = task.get("description", "")
+        deadline_at = task.get("deadline_at", "")
+
+        if not all(
+            isinstance(value, str)
+            for value in (course, description, deadline_at)
+        ):
+            return {
+                "success": False,
+                "error": f"Некорректные поля у задачи №{index + 1}."
+            }
+
+        normalized_tasks.append({
+            "title": title.strip(),
+            "course": course.strip(),
+            "description": description.strip(),
+            "deadline_at": deadline_at.strip()
+        })
+
+    processed_at = datetime.now(timezone.utc).isoformat()
+
+    return database.save_email_tasks(
+        uid=uid,
+        tasks=normalized_tasks,
+        processed_at=processed_at
+    )

@@ -43,6 +43,13 @@ def init_database():
             )
         """)
 
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS processed_emails (
+                uid TEXT PRIMARY KEY,
+                processed_at TEXT NOT NULL
+            )
+        """)
+
 
 def insert_task(
     title: str,
@@ -116,3 +123,55 @@ def update_task_status(task_id: int, status: str) -> bool:
         """, (status, task_id))
 
         return cursor.rowcount > 0
+
+
+def save_email_tasks(
+    uid: str,
+    tasks: list[dict],
+    processed_at: str
+) -> dict:
+    """Сохраняет задачи из письма, если оно ещё не обрабатывалось."""
+
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            INSERT OR IGNORE INTO processed_emails (uid, processed_at)
+            VALUES (?, ?)""", 
+            (uid, processed_at)
+        )
+
+        if cursor.rowcount == 0:
+            return {
+                "success": True,
+                "duplicate": True,
+                "created_count": 0,
+                "message": f"Письмо {uid} уже обработано."
+            }
+
+        created_count = 0
+
+        for task in tasks:
+            conn.execute("""
+                INSERT INTO tasks (
+                    title,
+                    course,
+                    description,
+                    deadline_at,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                task["title"],
+                task.get("course", ""),
+                task.get("description", ""),
+                task.get("deadline_at", ""),
+                processed_at
+            ))
+
+            created_count += 1
+
+        return {
+            "success": True,
+            "duplicate": False,
+            "created_count": created_count,
+            "message": f"Из письма {uid} добавлено задач: {created_count}."
+        }
