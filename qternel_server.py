@@ -20,14 +20,15 @@ from html.parser import HTMLParser
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import requests
 
+import event_dates
 import mail_state
 from icalendar import Calendar, Event
-from pydantic import AwareDatetime, BaseModel, ConfigDict, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError, WithJsonSchema, field_validator
 
 from fastmcp import FastMCP
 
@@ -296,21 +297,37 @@ class CalendarTask(BaseModel):
         return value
 
 
-def _calendar_bytes(task: CalendarTask) -> bytes:
-    start, end = task.event_start_at, task.event_end_at
-    if end and (not start or end <= start):
-        raise ValueError("Для event_end_at нужен более ранний event_start_at.")
-    if not start and not task.deadline_at:
-        raise ValueError("Уточните у пользователя event_start_at или deadline_at.")
+def _title(task: CalendarTask) -> str:
+    return (task.title or "").strip() or (task.course or "").strip() or "Событие"
 
+
+def _validate_calendar(task: CalendarTask) -> None:
+    start, end = task.event_start_at, task.event_end_at
+    if not start and not task.deadline_at:
+        raise event_dates.DateIssue("missing_date", "date", "Уточните начало события или дедлайн.")
+    try:
+        if end and (not start or end.astimezone(timezone.utc).replace(microsecond=0)
+                    <= start.astimezone(timezone.utc).replace(microsecond=0)):
+            raise event_dates.DateIssue("invalid_interval", "end", "Окончание должно быть позже начала.")
+        current = event_dates.now()
+        for when in (start, task.deadline_at):
+            if when and when.astimezone(timezone.utc).replace(microsecond=0) <= current:
+                raise event_dates.DateIssue("past_date", "date", "Указанная дата уже прошла.")
+    except OverflowError:
+        raise event_dates.DateIssue("invalid_date", "date", "Дата выходит за допустимый диапазон.") from None
+
+
+def _calendar_bytes(task: CalendarTask, included: set[str] | None = None) -> bytes:
+    _validate_calendar(task)
+    start, end = task.event_start_at, task.event_end_at
     calendar = Calendar()
     calendar.add("prodid", "-//UniFlow//Meetings MCP//RU")
     calendar.add("version", "2.0")
     stamp = datetime.now(timezone.utc)
-    title = (task.title or "").strip() or task.course or "Событие"
+    title = _title(task)
     details = "\n".join(filter(None, [task.course, task.description]))
     for kind, when in (("event", start), ("deadline", task.deadline_at)):
-        if when is None:
+        if when is None or (included is not None and kind not in included):
             continue
         event = Event()
         utc = when.astimezone(timezone.utc)
@@ -389,11 +406,13 @@ def email_mark_processed(uid: str) -> str:
 
 @mcp.tool
 def email_request_clarification(
-    uid: str, missing: list[Literal["date", "time", "timezone", "event", "end"]]
+    uid: str, missing: list[Literal["date", "time", "timezone", "event", "end", "past_date", "invalid_date"]]
 ) -> str:
     """Запросить у отправителя недостающие данные. Не более трёх запросов на цепочку."""
     labels = {"date": "дату", "time": "время начала или дедлайна", "timezone": "часовой пояс",
-              "event": "название события", "end": "корректное время окончания"}
+              "event": "название события", "end": "корректное время окончания",
+              "past_date": "актуальную дату (указанная дата уже прошла)",
+              "invalid_date": "корректную календарную дату"}
     if not missing:
         raise ValueError("Укажите недостающие поля")
     fields = ", ".join(labels[k] for k in dict.fromkeys(missing))
@@ -402,15 +421,47 @@ def email_request_clarification(
 
 
 @mcp.tool
-def email_reply_with_ics(uid: str, task: CalendarTask) -> str:
-    """Ответить автору ожидающего письма с ICS по данным, извлечённым Hermes."""
+def email_resolve_date(uid: str, day: str, clock: str, zone: str | None = None,
+                       message_index: int = -1) -> str:
+    """Проверить фрагменты даты из messages[message_index]. day: ДД.ММ[.ГГГГ], ISO или сегодня/завтра/послезавтра. clock: ЧЧ:ММ. zone: IANA, МСК, ±ЧЧ:ММ или null для APP_TIMEZONE."""
+    messages = mail_state.thread(uid)["messages"]
+    if not -1 <= message_index < len(messages):
+        raise ValueError("Проверьте индекс письма в messages")
+    try:
+        value = event_dates.resolve(day, clock, zone, messages[message_index]["date"])
+    except event_dates.DateIssue as exc:
+        return _json(exc.result())
+    return _json({"status": "valid", "iso": value})
+
+
+@mcp.tool
+def email_reply_with_ics(uid: str, task: Annotated[dict[str, Any], WithJsonSchema(CalendarTask.model_json_schema())]) -> str:
+    """Проверить задачу и ответить с ICS для новых записей. При needs_clarification запросите missing."""
     context = mail_state.thread(uid)
-    if task.source_message_id and task.source_message_id != context["source_message_id"]:
+    try:
+        data = CalendarTask.model_validate(task)
+        _validate_calendar(data)
+    except ValidationError as exc:
+        fields = [str(error["loc"][0]) for error in exc.errors()]
+        if all(f in {"event_start_at", "event_end_at", "deadline_at"} for f in fields):
+            issue = event_dates.DateIssue("invalid_date", "date", "Проверьте дату, время и часовой пояс.")
+            return _json({**issue.result(), "fields": fields})
+        return _json({"sent": False, "status": "invalid_task", "fields": fields})
+    except event_dates.DateIssue as exc:
+        return _json(exc.result())
+    if data.source_message_id and data.source_message_id != context["source_message_id"]:
         raise ValueError("Несовпадающий источник события")
-    task = task.model_copy(update={"source_message_id": context["source_message_id"]})
-    content = _calendar_bytes(task)
+    data = data.model_copy(update={"source_message_id": context["source_message_id"]})
+    if not (data.title or "").strip() and not (data.course or "").strip():
+        return _json(event_dates.DateIssue("missing_title", "event", "Уточните название события.").result())
+    entries = {kind: dt for kind, dt in (("event", data.event_start_at), ("deadline", data.deadline_at)) if dt}
+
+    def render(included):
+        return _calendar_bytes(data, included)
+
     body = "Здравствуйте!\n\nКалендарный файл по вашему письму во вложении."
-    return _json(mail_state.finish(uid, "completed", body, content, _send_email))
+    return _json(mail_state.finish(uid, "completed", body, send=_send_email,
+                                   calendar=(_title(data), entries, render)))
 
 
 if __name__ == "__main__":

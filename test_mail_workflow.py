@@ -1,6 +1,7 @@
 import json
 import os
 from email.message import EmailMessage
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -41,6 +42,7 @@ class Inbox:
 
 class Workflow(TestCase):
     def setUp(self):
+        self.enterContext(patch("event_dates.now", return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)))
         tmp = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(state, "DB", Path(tmp) / "mail.db"))
         self.enterContext(patch.dict(os.environ, MAIL_USERNAME="bot@example.org",
@@ -171,3 +173,89 @@ class Workflow(TestCase):
         self.box.messages[2] = msg.as_bytes()[:262145]
         self.assertTrue(state.scan())
         self.assertIn("Консультация", self.get()[0]["messages"][0]["body"])
+
+    def submit(self, row, **changes):
+        task = {"title": "Защита работы", "event_start_at": "2027-01-15T14:00:00+03:00"}
+        return json.loads(server.email_reply_with_ics.fn(row["uid"], task | changes))
+
+    def test_duplicate_new_thread(self):
+        self.submit(self.receive())
+        result = self.submit(self.receive(), title="  ЗАЩИТА   работы ", event_start_at="2027-01-15T11:00:00Z")
+        self.assertEqual(result["status"], "duplicate")
+        msg = self.send.call_args.args[0]
+        self.assertIn("уже создано", msg.get_content())
+        self.assertEqual(list(msg.iter_attachments()), [])
+        self.assertFalse(state.scan())
+        self.assertEqual(self.submit(self.receive(sender="new@example.org"))["status"], "completed")
+        self.assertEqual(self.submit(self.receive(), title="Другая работа")["status"], "completed")
+        self.assertEqual(self.submit(self.receive(), event_start_at="2027-01-15T12:00:00Z")["status"], "completed")
+
+    def test_partial_duplicate(self):
+        self.submit(self.receive())
+        result = self.submit(self.receive(), deadline_at="2027-01-15T11:00:00Z")
+        self.assertEqual(result["duplicates"], 1)
+        msg = self.send.call_args.args[0]
+        attachment, = msg.iter_attachments()
+        event, = Calendar.from_ical(attachment.get_payload(decode=True)).walk("VEVENT")
+        self.assertIn("Дедлайн", event["SUMMARY"])
+        self.assertIn("уже создано", msg.get_body().get_content())
+
+    def test_concurrent_claim(self):
+        row = self.receive()
+        # Simulate a second worker after the first committed but before SMTP returned.
+        def competing_send(message):
+            second = self.receive()
+            self.assertEqual(self.submit(second)["status"], "busy")
+        self.send.side_effect = competing_send
+        self.submit(row)
+        self.send.assert_called_once()
+        self.send.side_effect = None
+        self.assertEqual(self.submit(self.get()[0])["status"], "duplicate")
+
+    def test_uncertain_previous_smtp(self):
+        self.send.side_effect = TimeoutError()
+        with self.assertRaises(RuntimeError):
+            self.submit(self.receive())
+        self.assertEqual(self.submit(self.receive())["code"], "unknown_delivery")
+        self.send.assert_called_once()
+
+    def test_structured_errors(self):
+        row = self.receive()
+        for changes, code in [
+            ({"event_start_at": "2025-02-01T12:00:00Z"}, "past_date"),
+            ({"event_start_at": "2027-02-31T10:00:00Z"}, "invalid_date"),
+            ({"event_end_at": "2027-01-15T11:00:00Z"}, "invalid_interval"),
+            ({"title": "   "}, "missing_title"),
+        ]:
+            self.assertEqual(self.submit(row, **changes)["code"], code)
+        self.assertEqual(self.submit(row, task_type="unexpected")["status"], "invalid_task")
+        self.send.assert_not_called()
+        self.assertTrue(state.scan())
+
+    def test_mcp_dates_and_reply(self):
+        import asyncio
+        from fastmcp import Client
+        row = self.receive(Date="Sun, 20 Dec 2026 13:00:00 +0300")
+
+        async def call():
+            async with Client(server.mcp) as client:
+                result = await client.call_tool("email_resolve_date", {
+                    "uid": row["uid"], "day": "15.01", "clock": "14:00"})
+                iso = json.loads(result.content[0].text)["iso"]
+                self.assertEqual(iso, "2027-01-15T14:00:00+03:00")
+                result = await client.call_tool("email_reply_with_ics", {
+                    "uid": row["uid"], "task": {"title": "Зачёт", "event_start_at": iso}})
+                self.assertTrue(json.loads(result.content[0].text)["sent"])
+
+        with patch.dict(os.environ, APP_TIMEZONE="Europe/Moscow"):
+            asyncio.run(call())
+
+    def test_interrupted_send_does_not_block_queue(self):
+        self.submit(self.receive())
+        with state.transaction() as db:
+            db.execute("UPDATE mail SET status='sending'")
+            db.execute("UPDATE calendar_entries SET reserved_at=unixepoch()-301")
+        result = self.submit(self.receive())
+        self.assertEqual(result["code"], "unknown_delivery")
+        self.send.assert_called_once()
+        self.assertEqual(self.submit(self.receive(), title="Ещё одно событие")["status"], "completed")

@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -25,6 +26,9 @@ TASK = {
 
 
 class CalendarTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("event_dates.now", return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+
     async def test_create(self):
         with TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
             async with Client(server.mcp) as client:
@@ -68,3 +72,37 @@ class CalendarTests(unittest.IsolatedAsyncioTestCase):
         attachment, = message.iter_attachments()
         self.assertEqual(attachment.get_content_type(), "text/calendar")
         self.assertEqual(len(Calendar.from_ical(attachment.get_payload(decode=True)).walk("VEVENT")), 1)
+
+    def test_date_fragments(self):
+        from event_dates import resolve
+        header = "Sun, 20 Dec 2026 13:00:00 +0300"
+        with patch.dict(os.environ, APP_TIMEZONE="Europe/Moscow"):
+            for text, expected in [
+                ("03/04/2027", "2027-04-03"), ("03-04-2027", "2027-04-03"),
+                ("2027-04-03", "2027-04-03"), ("15.01", "2027-01-15"),
+                ("20.12", "2026-12-20"), ("29.02", "2028-02-29"),
+                ("завтра", "2026-12-21"), ("послезавтра", "2026-12-22"),
+            ]:
+                with self.subTest(text=text):
+                    self.assertEqual(resolve(text, "14:00", None, header), expected + "T14:00:00+03:00")
+            self.assertEqual(resolve("20.12", "12:00", None, header), "2027-12-20T12:00:00+03:00")
+            self.assertEqual(resolve("20.12", "14:00", "+05:00", header), "2027-12-20T14:00:00+05:00")
+
+    def test_date_errors(self):
+        from event_dates import DateIssue, resolve
+        for day, clock, zone, code in [
+            ("31.02.2027", "15:00", "UTC", "invalid_date"),
+            ("10.12.2025", "15:00", "UTC", "past_date"),
+            ("01.12.2027", "25:00", "UTC", "invalid_time"),
+            ("01.12.2027", "15:00", "bad/zone", "invalid_timezone"),
+            ("28.03.2027", "02:30", "Europe/Berlin", "ambiguous_time"),
+            ("31.10.2027", "02:30", "Europe/Berlin", "ambiguous_time"),
+            ("завтра", "15:00", "UTC", "invalid_date"),
+        ]:
+            with self.subTest(day=day, clock=clock), self.assertRaises(DateIssue) as exc:
+                resolve(day, clock, zone, "")
+            self.assertEqual(exc.exception.code, code)
+
+    def test_past_manual(self):
+        with self.assertRaisesRegex(ValueError, "прошла"):
+            server._calendar_bytes(server.CalendarTask(deadline_at="2025-12-31T23:59:59Z"))
