@@ -1,3 +1,20 @@
+import imaplib
+import email
+import os
+from email.header import decode_header
+from email.utils import parseaddr
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+YANDEX_EMAIL = os.getenv("YANDEX_EMAIL")
+YANDEX_APP_PASSWORD = os.getenv("YANDEX_APP_PASSWORD")
+IMAP_HOST = "imap.ya.ru"
+IMAP_PORT = 993
+
 from datetime import datetime, timezone
 import database
 

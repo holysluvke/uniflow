@@ -17,12 +17,6 @@ DB_PATH = DB_DIR / "uniflow.db"
 
 load_dotenv(BASE_DIR / ".env")
 
-YANDEX_EMAIL = os.getenv("YANDEX_EMAIL")
-YANDEX_APP_PASSWORD = os.getenv("YANDEX_APP_PASSWORD")
-
-IMAP_HOST = "imap.ya.ru"
-IMAP_PORT = 993
-
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 TELEGRAM_API = "https://api.telegram.org"
@@ -103,7 +97,7 @@ def list_unread_emails(limit: int = 10) -> dict:
     mail = None
 
     try:
-        mail = connect_to_mail()
+        mail = service.connect_to_mail()
 
         status, _ = mail.select("INBOX", readonly=True)
 
@@ -135,8 +129,8 @@ def list_unread_emails(limit: int = 10) -> dict:
 
             emails.append({
                 "uid": uid.decode(),
-                "from": decode_mime_header(message.get("From")),
-                "subject": decode_mime_header(message.get("Subject")),
+                "from": service.decode_mime_header(message.get("From")),
+                "subject": service.decode_mime_header(message.get("Subject")),
                 "date": message.get("Date", "")
             })
 
@@ -170,7 +164,7 @@ def get_email(uid: str) -> dict:
     mail = None
 
     try:
-        mail = connect_to_mail()
+        mail = service.connect_to_mail()
 
         status, _ = mail.select("INBOX", readonly=True)
 
@@ -192,14 +186,14 @@ def get_email(uid: str) -> dict:
         return {
             "success": True,
             "uid": uid,
-            "from": decode_mime_header(message.get("From")),
+            "from": service.decode_mime_header(message.get("From")),
             "sender": parseaddr(
-                decode_mime_header(message.get("From"))
+                service.decode_mime_header(message.get("From"))
             )[1],
-            "to": decode_mime_header(message.get("To")),
-            "subject": decode_mime_header(message.get("Subject")),
+            "to": service.decode_mime_header(message.get("To")),
+            "subject": service.decode_mime_header(message.get("Subject")),
             "date": message.get("Date", ""),
-            "body": extract_email_body(message)[:8000]
+            "body": service.extract_email_body(message)[:8000]
         }
 
     except Exception as error:
