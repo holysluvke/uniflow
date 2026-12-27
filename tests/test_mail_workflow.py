@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from icalendar import Calendar
 
-import mail_state as state
-import qternel_server as server
+from uniflow import mail_state as state
+from uniflow import qternel_server as server
 
 
 class Inbox:
@@ -42,14 +42,14 @@ class Inbox:
 
 class Workflow(TestCase):
     def setUp(self):
-        self.enterContext(patch("event_dates.now", return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        self.enterContext(patch("uniflow.event_dates.now", return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)))
         tmp = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.object(state, "DB", Path(tmp) / "mail.db"))
         self.enterContext(patch.dict(os.environ, MAIL_USERNAME="bot@example.org",
                                      MAIL_PASSWORD="test", MAIL_SMTP_PORT="465"))
         self.box = Inbox()
-        self.enterContext(patch("mail_state.inbox")).return_value.__enter__.return_value = self.box
-        self.send = self.enterContext(patch("qternel_server.smtplib.SMTP_SSL")).return_value.send_message
+        self.enterContext(patch("uniflow.mail_state.inbox")).return_value.__enter__.return_value = self.box
+        self.send = self.enterContext(patch("uniflow.qternel_server.smtplib.SMTP_SSL")).return_value.send_message
         self.box.add()
         self.assertFalse(state.scan())
 

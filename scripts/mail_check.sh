@@ -5,7 +5,7 @@ exec venv/bin/python - <<'PY'
 import json
 from pathlib import Path
 from dotenv import load_dotenv
-from mail_state import scan
+from uniflow.mail_state import scan
 
 load_dotenv(Path.home() / ".hermes" / ".env", override=True)
 try:

@@ -13,9 +13,9 @@ import ssl
 import unicodedata
 from datetime import timezone
 
-import event_dates
+from . import event_dates
 
-DB = Path(__file__).with_name("mail_state.db")
+DB = Path(__file__).resolve().parents[1] / "data" / "mail_state.db"
 ID = re.compile(r"<[^<>\s]+@[^<>\s]+>")
 
 
@@ -27,6 +27,7 @@ def account():
 
 @contextmanager
 def transaction():
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not DB.exists():
         DB.touch(mode=0o600, exist_ok=True)
     db = sqlite3.connect(DB, timeout=30)

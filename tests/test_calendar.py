@@ -9,7 +9,7 @@ from unittest.mock import patch
 from fastmcp import Client
 from icalendar import Calendar
 
-import qternel_server as server
+from uniflow import qternel_server as server
 
 
 TASK = {
@@ -27,7 +27,7 @@ TASK = {
 
 class CalendarTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch("event_dates.now", return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)))
+        self.enterContext(patch("uniflow.event_dates.now", return_value=datetime(2026, 1, 1, tzinfo=timezone.utc)))
 
     async def test_create(self):
         with TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
@@ -52,7 +52,7 @@ class CalendarTests(unittest.IsolatedAsyncioTestCase):
                 server._calendar_bytes(server.CalendarTask(**(TASK | change)))
 
     @patch.dict(os.environ, TELEGRAM_ALLOWED_USERS="123", TELEGRAM_BOT_TOKEN="test")
-    @patch("qternel_server.requests.post")
+    @patch("uniflow.qternel_server.requests.post")
     def test_telegram(self, post):
         task = server.CalendarTask(deadline_at=TASK["deadline_at"])
         with self.assertRaises(ValueError):
@@ -64,7 +64,7 @@ class CalendarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(Calendar.from_ical(data).walk("VEVENT")), 1)
 
     @patch.dict(os.environ, MAIL_USERNAME="a@example.org", MAIL_PASSWORD="test", MAIL_SMTP_PORT="465")
-    @patch("qternel_server.smtplib.SMTP_SSL")
+    @patch("uniflow.qternel_server.smtplib.SMTP_SSL")
     def test_email(self, smtp):
         task = server.CalendarTask(event_start_at=TASK["event_start_at"], deadline_at=None)
         server.calendar_send_ics.fn(task, "email", "b@example.org")
@@ -74,7 +74,7 @@ class CalendarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(Calendar.from_ical(attachment.get_payload(decode=True)).walk("VEVENT")), 1)
 
     def test_date_fragments(self):
-        from event_dates import resolve
+        from uniflow.event_dates import resolve
         header = "Sun, 20 Dec 2026 13:00:00 +0300"
         with patch.dict(os.environ, APP_TIMEZONE="Europe/Moscow"):
             for text, expected in [
@@ -89,7 +89,7 @@ class CalendarTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resolve("20.12", "14:00", "+05:00", header), "2027-12-20T14:00:00+05:00")
 
     def test_date_errors(self):
-        from event_dates import DateIssue, resolve
+        from uniflow.event_dates import DateIssue, resolve
         for day, clock, zone, code in [
             ("31.02.2027", "15:00", "UTC", "invalid_date"),
             ("10.12.2025", "15:00", "UTC", "past_date"),

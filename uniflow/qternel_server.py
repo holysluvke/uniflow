@@ -25,8 +25,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import requests
 
-import event_dates
-import mail_state
+from . import event_dates, mail_state
 from icalendar import Calendar, Event
 from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError, WithJsonSchema, field_validator
 
