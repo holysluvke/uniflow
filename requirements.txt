@@ -3,3 +3,4 @@ requests>=2.31,<3.0
 icalendar>=6,<8
 pydantic>=2,<3
 python-dotenv>=1,<2
+clipspy>=1.0.6,<2

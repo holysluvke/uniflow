@@ -1,4 +1,14 @@
 mcp_servers:
+  uniflow_priority:
+    command: ${userHome}/uniflow/venv/bin/python
+    cwd: ${userHome}/uniflow
+    args: [-m, uniflow.rules_server]
+    timeout: 30
+    trust: untrusted
+    tools:
+      resources: false
+      prompts: false
+      include: [classify, check_conflicts, react]
   uniflow_tasks:
     command: ${userHome}/uniflow/venv/bin/python
     cwd: ${userHome}/uniflow

@@ -1,7 +1,7 @@
 ; сущности
 (deftemplate category (slot name) (slot urgent) (slot soon) (slot prepare))  ; пороги в днях
-(deftemplate deadline (slot id) (slot kind) (slot days))
-(deftemplate verdict (slot id) (slot level) (slot reason))
+(deftemplate deadline (slot id) (slot kind) (slot days) (slot expired (default FALSE)))
+(deftemplate verdict (slot id) (slot level) (slot reason) (slot overloaded (default FALSE)))
 (deftemplate event (slot id) (slot start) (slot end))  ; минуты
 (deftemplate conflict (slot first) (slot second))
 
@@ -34,21 +34,22 @@
 
 ; дедики
 (defrule overdue
-   (deadline (id ?i) (days ?d&:(< ?d 0)))
+   (deadline (id ?i) (days ?d) (expired ?expired))
+   (test (or (< ?d 0) (eq ?expired TRUE)))
    => (assert (verdict (id ?i) (level overdue) (reason "Срок прошёл"))))
 
 (defrule urgent
-   (deadline (id ?i) (kind ?k) (days ?d&:(>= ?d 0)))
+   (deadline (id ?i) (kind ?k) (expired FALSE) (days ?d&:(>= ?d 0)))
    (category (name ?k) (urgent ?u&:(<= ?d ?u)))
    => (assert (verdict (id ?i) (level urgent) (reason (str-cat "Осталось не больше " ?u " дн.")))))
 
 (defrule soon
-   (deadline (id ?i) (kind ?k) (days ?d))
+   (deadline (id ?i) (kind ?k) (expired FALSE) (days ?d))
    (category (name ?k) (urgent ?u&:(> ?d ?u)) (soon ?s&:(<= ?d ?s)))
    => (assert (verdict (id ?i) (level soon) (reason (str-cat "Осталось не больше " ?s " дн.")))))
 
 (defrule normal
-   (deadline (id ?i) (kind ?k) (days ?d))
+   (deadline (id ?i) (kind ?k) (expired FALSE) (days ?d))
    (category (name ?k) (soon ?s&:(> ?d ?s)))
    => (assert (verdict (id ?i) (level normal) (reason "Время есть"))))
 
@@ -57,9 +58,10 @@
    (declare (salience -10))
    (deadline (id ?a) (days ?da))
    ?v <- (verdict (id ?a) (level soon))
-   (deadline (id ?b&:(<> ?b ?a)) (days ?db&:(<= (abs (- ?da ?db)) 2)))
-   (deadline (id ?c&:(and (> ?c ?b) (<> ?c ?a))) (days ?dc&:(<= (abs (- ?da ?dc)) 2)))
-   => (modify ?v (level urgent) (reason "Рядом ещё минимум два дедлайна")))
+   (exists
+      (deadline (id ?b&:(<> ?b ?a)) (days ?db&:(<= (abs (- ?da ?db)) 2)))
+      (deadline (id ?c&:(and (> ?c ?b) (<> ?c ?a))) (days ?dc&:(<= (abs (- ?da ?dc)) 2))))
+   => (modify ?v (level urgent) (overloaded TRUE) (reason "Рядом ещё минимум два дедлайна")))
 
 ; события
 (defrule overlap

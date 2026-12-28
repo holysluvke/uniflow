@@ -207,6 +207,8 @@ class Workflow(TestCase):
         result = self.submit(self.receive(), deadline_at="2027-01-15T11:00:00Z")
         self.assertEqual(result["duplicates"], 1)
         msg = self.send.call_args.args[0]
+        self.assertIn("Дедлайн: 15.01.2027 14:00 МСК", msg.get_body().get_content())
+        self.assertNotIn("Событие:", msg.get_body().get_content())
         attachment, = msg.iter_attachments()
         event, = Calendar.from_ical(attachment.get_payload(decode=True)).walk("VEVENT")
         self.assertIn("Дедлайн", event["SUMMARY"])

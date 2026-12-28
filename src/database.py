@@ -40,6 +40,10 @@ def init_database(*, reset_legacy=False):
             telegram_user_id INTEGER NOT NULL REFERENCES users(telegram_user_id),
             title TEXT NOT NULL, course TEXT, description TEXT, deadline_at TEXT,
             status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL)""")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
+        for name in ("task_type", "priority"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(telegram_user_id,status,id)")
         db.execute("""CREATE TABLE IF NOT EXISTS task_reminders (
             task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -86,11 +90,18 @@ def digest_sent(user, day):
         db.execute("UPDATE users SET last_digest=? WHERE telegram_user_id=?", (day, user))
 
 
-def insert_task(user, title, course, description, deadline_at, created_at):
+def insert_task(user, title, course, description, deadline_at, created_at, task_type=None):
     with get_connection() as db:
         return db.execute("""INSERT INTO tasks
-            (telegram_user_id,title,course,description,deadline_at,created_at)
-            VALUES (?,?,?,?,?,?)""", (user,title,course,description,deadline_at,created_at)).lastrowid
+            (telegram_user_id,title,course,description,deadline_at,created_at,task_type)
+            VALUES (?,?,?,?,?,?,?)""", (user,title,course,description,deadline_at,created_at,task_type)).lastrowid
+
+
+def save_priorities(user, changes):
+    if changes:
+        with get_connection() as db:
+            db.executemany("""UPDATE tasks SET priority=? WHERE telegram_user_id=?
+                AND id=? AND status!='done'""", [(value, user, key) for key, value in changes])
 
 
 def select_tasks(user, status="all"):
@@ -108,7 +119,7 @@ def select_task(user, task_id):
 
 def update_task_status(user, task_id, status):
     with get_connection() as db:
-        return bool(db.execute("""UPDATE tasks SET status=? WHERE telegram_user_id=?
+        return bool(db.execute("""UPDATE tasks SET status=?,priority=NULL WHERE telegram_user_id=?
             AND id=? AND status!='done'""", (status,user,task_id)).rowcount)
 
 

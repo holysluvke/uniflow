@@ -19,7 +19,10 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_HOME_CHANNEL") or os.getenv("TELEGRAM_CHA
 TELEGRAM_API = "https://api.telegram.org"
 
 SRC_DIR = BASE_DIR / "src"
+sys.path.insert(0, str(BASE_DIR))
 sys.path.insert(0, str(SRC_DIR))
+
+from uniflow.priority import CalendarTask, TaskType, calendar_summary, check_conflicts, classify, explain
 
 import database
 import service
@@ -45,10 +48,10 @@ def bind_tasks(server, user):
     # Captured by the transport; never accepted as a tool argument.
     @server.tool()
     def add_task(title: str, course: str = "", description: str = "",
-                 deadline_at: str | None = None) -> dict:
+                 deadline_at: str | None = None, task_type: TaskType | None = None) -> dict:
         """Добавить задачу. Срок ISO 8601 с часовым поясом (Москва +03:00) или null."""
         database.register(user)
-        return service.add_task(user, title, course, description, deadline_at)
+        return service.add_task(user, title, course, description, deadline_at, task_type)
 
     @server.tool()
     def list_tasks(status: str = "all") -> list | dict:
@@ -72,7 +75,6 @@ bind_tasks(mcp, _owner())
 def private_server(user):
     if not database.subscriber(user):
         raise PermissionError("Неизвестный пользователь")
-    sys.path.insert(0, str(BASE_DIR))
     from uniflow import qternel_server as calendar
     server = FastMCP("uniflow-private", mask_error_details=True)
     bind_tasks(server, user)
@@ -80,8 +82,29 @@ def private_server(user):
     @server.tool(name="calendar_send_ics")
     def send_calendar(task: calendar.CalendarTask) -> dict:
         """Создать и отправить файл ICS только в текущий чат. Даты ISO 8601 с часовым поясом."""
-        calendar._send_calendar_document(str(user), calendar._calendar_bytes(task))
-        return {"sent": True}
+        content = calendar._calendar_bytes(task)
+        summary = calendar_summary(task)
+        calendar._send_calendar_document(str(user), content)
+        return {"sent": True, "message": "Файл ICS отправлен.\n" + summary}
+
+    @server.tool(name="classify")
+    def assess(tasks: list[CalendarTask]) -> dict:
+        """Оценить указанные дедлайны без сохранения. Для своих задач используй list_tasks."""
+        results = classify(tasks)
+        lines = []
+        for task, result in zip(tasks, results):
+            detail = "выполнено" if task.status == "done" else "без срока"
+            if result["matched_rules"]:
+                detail = explain(result)
+            lines.append(f"{task.title or 'Задача'} — {detail}")
+        return {"results": results, "message": "\n".join(lines) or "Задач нет."}
+
+    @server.tool(name="check_conflicts")
+    def conflicts(events: list[CalendarTask]) -> dict:
+        """Проверить пересечения указанных событий с известными началом и концом."""
+        pairs = check_conflicts(events)
+        lines = [f"Пересекаются: {a} и {b}." for a, b in pairs]
+        return {"conflicts": pairs, "message": "\n".join(lines) or "Пересечений нет."}
 
     return server
 
