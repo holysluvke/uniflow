@@ -190,6 +190,18 @@ class Workflow(TestCase):
         self.assertEqual(self.submit(self.receive(), title="Другая работа")["status"], "completed")
         self.assertEqual(self.submit(self.receive(), event_start_at="2027-01-15T12:00:00Z")["status"], "completed")
 
+    def test_mail_deadline_only_creates_calendar_entry(self):
+        deadline = "2027-01-16T09:30:00+03:00"
+        result = self.submit(self.receive(), event_start_at=None, deadline_at=deadline)
+        self.assertEqual(result["status"], "completed")
+        attachment, = self.send.call_args.args[0].iter_attachments()
+        event, = Calendar.from_ical(attachment.get_payload(decode=True)).walk("VEVENT")
+        self.assertIn("Дедлайн", event["SUMMARY"])
+        self.assertEqual(self.submit(self.receive(), event_start_at=None,
+                                     deadline_at=deadline)["status"], "duplicate")
+        with state.transaction() as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='deadline_outbox'").fetchone())
+
     def test_partial_duplicate(self):
         self.submit(self.receive())
         result = self.submit(self.receive(), deadline_at="2027-01-15T11:00:00Z")

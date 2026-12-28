@@ -1,4 +1,6 @@
 import email
+import argparse
+import fcntl
 import os
 import sys
 from email.utils import parseaddr
@@ -7,13 +9,13 @@ from datetime import datetime, timezone
 
 import requests
 from dotenv import load_dotenv
-from mcp.server import MCPServer
+from fastmcp import FastMCP
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR / ".env", interpolate=False)
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_HOME_CHANNEL") or os.getenv("TELEGRAM_CHAT_ID")
 TELEGRAM_API = "https://api.telegram.org"
 
 SRC_DIR = BASE_DIR / "src"
@@ -22,8 +24,8 @@ sys.path.insert(0, str(SRC_DIR))
 import database
 import service
 
-mcp = MCPServer(
-    name="uniflow",
+mcp = FastMCP(
+    name="uniflow_tasks",
     version="1.1.0",
     instructions="MCP-сервер учебного проекта UniFlow: задачи, почта, Telegram и напоминания."
 )
@@ -35,44 +37,53 @@ def ping() -> str:
     return "UniFlow MCP работает!"
 
 
-@mcp.tool()
-def add_task(
-    title: str,
-    course: str = "",
-    description: str = "",
-    deadline_at: str = ""
-) -> dict:
-    """Добавляет учебную задачу в SQLite."""
-    return service.add_task(
-        title=title,
-        course=course,
-        description=description,
-        deadline_at=deadline_at
-    )
+def _owner():
+    return int(TELEGRAM_CHAT_ID or "0")
 
 
-@mcp.tool()
-def list_tasks(status: str = "all") -> list | dict:
-    """Возвращает задачи. Статусы: all, pending, overdue, done."""
-    return service.list_tasks(status)
+def bind_tasks(server, user):
+    # Captured by the transport; never accepted as a tool argument.
+    @server.tool()
+    def add_task(title: str, course: str = "", description: str = "",
+                 deadline_at: str | None = None) -> dict:
+        """Добавить задачу. Срок ISO 8601 с часовым поясом (Москва +03:00) или null."""
+        database.register(user)
+        return service.add_task(user, title, course, description, deadline_at)
+
+    @server.tool()
+    def list_tasks(status: str = "all") -> list | dict:
+        """Задачи пользователя. Статусы: all, pending, overdue, done."""
+        return service.list_tasks(user, status)
+
+    @server.tool()
+    def get_task(task_id: int) -> dict:
+        """Получить свою задачу по ID."""
+        return service.get_task(user, task_id)
+
+    @server.tool()
+    def complete_task(task_id: int) -> dict:
+        """Отметить свою задачу выполненной и прекратить напоминания."""
+        return service.complete_task(user, task_id)
 
 
-@mcp.tool()
-def get_task(task_id: int) -> dict:
-    """Получает задачу по её ID."""
-    return service.get_task(task_id)
+bind_tasks(mcp, _owner())
 
 
-@mcp.tool()
-def complete_task(task_id: int) -> dict:
-    """Отмечает задачу выполненной; напоминания по ней прекращаются."""
-    return service.complete_task(task_id)
+def private_server(user):
+    if not database.subscriber(user):
+        raise PermissionError("Неизвестный пользователь")
+    sys.path.insert(0, str(BASE_DIR))
+    from uniflow import qternel_server as calendar
+    server = FastMCP("uniflow-private", mask_error_details=True)
+    bind_tasks(server, user)
 
+    @server.tool(name="calendar_send_ics")
+    def send_calendar(task: calendar.CalendarTask) -> dict:
+        """Создать и отправить файл ICS только в текущий чат. Даты ISO 8601 с часовым поясом."""
+        calendar._send_calendar_document(str(user), calendar._calendar_bytes(task))
+        return {"sent": True}
 
-@mcp.tool()
-def save_email_tasks(uid: str, tasks: list[dict]) -> dict:
-    """Сохраняет задачи, извлечённые из письма."""
-    return service.save_email_tasks(uid, tasks)
+    return server
 
 
 @mcp.tool()
@@ -84,7 +95,7 @@ def list_unread_emails(limit: int = 10) -> dict:
     mail = None
     try:
         mail = service.connect_to_mail()
-        status, _ = mail.select("INBOX", readonly=True)
+        status, _ = mail.select(service.MAIL_FOLDER, readonly=True)
         if status != "OK":
             return {"success": False, "error": "Не удалось открыть входящие."}
 
@@ -122,7 +133,7 @@ def list_unread_emails(limit: int = 10) -> dict:
     except Exception as error:
         return {
             "success": False,
-            "error": f"Ошибка почты: {type(error).__name__}: {error}"
+            "error": f"Ошибка почты: {type(error).__name__}"
         }
     finally:
         if mail:
@@ -141,7 +152,7 @@ def get_email(uid: str) -> dict:
     mail = None
     try:
         mail = service.connect_to_mail()
-        status, _ = mail.select("INBOX", readonly=True)
+        status, _ = mail.select(service.MAIL_FOLDER, readonly=True)
         if status != "OK":
             return {"success": False, "error": "Не удалось открыть входящие."}
 
@@ -165,7 +176,7 @@ def get_email(uid: str) -> dict:
     except Exception as error:
         return {
             "success": False,
-            "error": f"Ошибка почты: {type(error).__name__}: {error}"
+            "error": f"Ошибка почты: {type(error).__name__}"
         }
     finally:
         if mail:
@@ -189,7 +200,7 @@ def check_connection() -> dict:
         response.raise_for_status()
         data = response.json()
         if not data.get("ok"):
-            return {"success": False, "error": data}
+            return {"success": False, "error": "Telegram отклонил запрос."}
 
         bot = data["result"]
         return {
@@ -197,11 +208,11 @@ def check_connection() -> dict:
             "bot_name": bot["first_name"],
             "username": bot.get("username")
         }
-    except requests.RequestException as error:
-        return {"success": False, "error": str(error)}
+    except (requests.RequestException, ValueError):
+        return {"success": False, "error": "Ошибка соединения с Telegram."}
 
 
-def _send_telegram_message(text: str, chat_id: str = "") -> dict:
+def _send_telegram_message(text: str, chat_id: str = "", *, scheduled=False) -> dict:
     """Внутренняя отправка сообщения в Telegram."""
     if not TELEGRAM_BOT_TOKEN:
         return {"success": False, "error": "Не задан токен бота."}
@@ -209,6 +220,13 @@ def _send_telegram_message(text: str, chat_id: str = "") -> dict:
     target_chat = chat_id or TELEGRAM_CHAT_ID
     if not target_chat:
         return {"success": False, "error": "Не задан chat_id."}
+    allowed = os.getenv("TELEGRAM_ALLOWED_USERS", "").replace(",", " ").split()
+    if scheduled:
+        recipient = database.subscriber(int(target_chat))
+        if not recipient or not recipient["notifications"]:
+            return {"success": False, "error": "Уведомления отключены."}
+    elif target_chat not in (allowed or [TELEGRAM_CHAT_ID]):
+        return {"success": False, "error": "Чат не разрешён."}
     if not text.strip():
         return {"success": False, "error": "Сообщение пустое."}
 
@@ -225,15 +243,15 @@ def _send_telegram_message(text: str, chat_id: str = "") -> dict:
         response.raise_for_status()
         data = response.json()
         if not data.get("ok"):
-            return {"success": False, "error": data}
+            return {"success": False, "error": "Telegram отклонил запрос."}
 
         return {
             "success": True,
             "message_id": data["result"]["message_id"],
             "chat_id": str(data["result"]["chat"]["id"])
         }
-    except requests.RequestException as error:
-        return {"success": False, "error": str(error)}
+    except (requests.RequestException, ValueError):
+        return {"success": False, "error": "Ошибка соединения с Telegram."}
 
 
 @mcp.tool()
@@ -242,73 +260,75 @@ def send_message(text: str, chat_id: str = "") -> dict:
     return _send_telegram_message(text, chat_id)
 
 
-@mcp.tool()
-def process_deadlines() -> dict:
-    """Проверяет дедлайны, отправляет напоминания и отмечает просрочку.
-
-    Планировщик Hermes должен вызывать этот инструмент раз в 15 минут.
-    Инструмент сам отправляет уведомления в Telegram.
-    """
-    actions = service.get_due_deadline_notifications()
-    sent = []
-    failed = []
-
-    for reminder in actions["notifications"]:
-        result = _send_telegram_message(reminder["text"])
-        if not result.get("success"):
-            failed.append({
-                "task_id": reminder["task_id"],
-                "reminder_type": reminder["reminder_type"],
-                "error": result.get("error", "Неизвестная ошибка Telegram")
-            })
+def dispatch(*, digest=False, everyone=False):
+    day = datetime.now(service.LOCAL_ZONE).date().isoformat()
+    users = database.recipients(digest_day=day if digest else None) if everyone else [_owner()]
+    sent = failed = overdue = 0
+    for user in users:
+        recipient = database.subscriber(user)
+        if not recipient:
             continue
+        if digest:
+            if not recipient["notifications"]:
+                continue
+            text = service.build_daily_digest(user)["text"]
+            result = _send_telegram_message(text, str(user), scheduled=True)
+            if result["success"]:
+                if everyone:
+                    database.digest_sent(user, day)
+                sent += 1
+            else:
+                failed += 1
+            continue
+        actions = service.get_due_deadline_notifications(user)
+        overdue += actions["overdue_updated"]
+        if not recipient["notifications"]:
+            continue
+        for item in actions["notifications"]:
+            task = database.select_task(user, item["task_id"])
+            if not task or task["status"] == "done":
+                continue
+            result = _send_telegram_message(item["text"], str(user), scheduled=True)
+            if result["success"]:
+                database.record_task_reminder(user, item["task_id"], item["reminder_type"],
+                                              datetime.now(timezone.utc).isoformat())
+                sent += 1
+            else:
+                failed += 1
+    return {"success": failed == 0, "notifications_sent": sent, "notifications_failed": failed,
+            "overdue_updated": overdue}
 
-        try:
-            recorded = database.record_task_reminder(
-                task_id=reminder["task_id"],
-                reminder_type=reminder["reminder_type"],
-                sent_at=datetime.now(timezone.utc).isoformat()
-            )
-            sent.append({
-                "task_id": reminder["task_id"],
-                "reminder_type": reminder["reminder_type"],
-                "recorded": recorded
-            })
-        except Exception as error:
-            # Сообщение уже ушло; ошибка записи может привести к повторной отправке.
-            failed.append({
-                "task_id": reminder["task_id"],
-                "reminder_type": reminder["reminder_type"],
-                "error": f"Сообщение отправлено, но запись в БД не удалась: {error}"
-            })
 
-    return {
-        "success": len(failed) == 0,
-        "overdue_updated": actions["overdue_updated"],
-        "notifications_sent": len(sent),
-        "notifications_failed": len(failed),
-        "sent": sent,
-        "failed": failed,
-        "skipped_deadline_task_ids": actions["skipped_deadline_task_ids"]
-    }
+def bind_notifications(server, everyone=False):
+    def locked(digest):
+        with (database.DB_DIR / "notifications.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return dispatch(digest=digest, everyone=everyone)
+
+    @server.tool()
+    def process_deadlines() -> dict:
+        """Проверить сроки и отправить напоминания."""
+        return locked(False)
+
+    @server.tool()
+    def send_daily_digest() -> dict:
+        """Отправить сводку активных задач."""
+        return locked(True)
 
 
-@mcp.tool()
-def send_daily_digest() -> dict:
-    """Формирует и отправляет утреннюю сводку активных задач в Telegram."""
-    digest = service.build_daily_digest()
-    result = _send_telegram_message(digest["text"])
-    if not result.get("success"):
-        return {"success": False, "error": result.get("error")}
-
-    return {
-        "success": True,
-        "message": "Ежедневная сводка отправлена.",
-        "counts": digest["counts"],
-        "telegram_message_id": result.get("message_id")
-    }
+bind_notifications(mcp)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--user", type=int)
+    group.add_argument("--scheduler", action="store_true")
+    args = parser.parse_args()
     database.init_database()
-    mcp.run(transport="stdio")
+    if args.user is not None:
+        mcp = private_server(args.user)
+    elif args.scheduler:
+        mcp = FastMCP("uniflow-scheduler")
+        bind_notifications(mcp, everyone=True)
+    mcp.run(transport="stdio", show_banner=False)

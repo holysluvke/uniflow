@@ -5,18 +5,21 @@ import html
 from datetime import datetime, timezone, timedelta
 from email.header import decode_header
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
 import database
 
 BASE_DIR = Path(__file__).resolve().parents[1]
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR / ".env", interpolate=False)
 
-YANDEX_EMAIL = os.getenv("YANDEX_EMAIL")
-YANDEX_APP_PASSWORD = os.getenv("YANDEX_APP_PASSWORD")
-IMAP_HOST = "imap.ya.ru"
-IMAP_PORT = 993
+YANDEX_EMAIL = os.getenv("MAIL_USERNAME") or os.getenv("YANDEX_EMAIL")
+YANDEX_APP_PASSWORD = os.getenv("MAIL_PASSWORD") or os.getenv("YANDEX_APP_PASSWORD")
+IMAP_HOST = os.getenv("MAIL_IMAP_HOST", "imap.ya.ru")
+IMAP_PORT = int(os.getenv("MAIL_IMAP_PORT", "993"))
+MAIL_FOLDER = os.getenv("MAIL_FOLDER") or "INBOX"
+LOCAL_ZONE = ZoneInfo("Europe/Moscow")
 
 
 # Почта ---------------------------------------------------------------------
@@ -26,7 +29,7 @@ def connect_to_mail():
     if not YANDEX_EMAIL or not YANDEX_APP_PASSWORD:
         raise ValueError("Не заданы настройки Яндекс.Почты в .env")
 
-    mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+    mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=30)
     mail.login(YANDEX_EMAIL, YANDEX_APP_PASSWORD)
     return mail
 
@@ -68,21 +71,27 @@ def extract_email_body(message):
 # Работа с задачами ---------------------------------------------------------
 
 def add_task(
+    user: int,
     title: str,
     course: str = "",
     description: str = "",
-    deadline_at: str = ""
+    deadline_at: str | None = None
 ) -> dict:
     """Добавляет новую учебную задачу."""
     if not title or not title.strip():
         return {"success": False, "error": "Название задачи не может быть пустым."}
 
+    deadline_at = (deadline_at or "").strip() or None
+    if deadline_at and not _valid_deadline(deadline_at):
+        return {"success": False, "error": "Укажите срок в ISO 8601 с часовым поясом."}
+
     created_at = datetime.now(timezone.utc).isoformat()
     task_id = database.insert_task(
+        user,
         title=title.strip(),
         course=course.strip(),
         description=description.strip(),
-        deadline_at=deadline_at.strip(),
+        deadline_at=deadline_at,
         created_at=created_at
     )
     return {
@@ -92,7 +101,7 @@ def add_task(
     }
 
 
-def list_tasks(status: str = "all") -> list | dict:
+def list_tasks(user: int, status: str = "all") -> list | dict:
     """Возвращает список задач."""
     allowed_statuses = {"all", "pending", "overdue", "done"}
     if status not in allowed_statuses:
@@ -100,74 +109,37 @@ def list_tasks(status: str = "all") -> list | dict:
             "success": False,
             "error": "Допустимые статусы: all, pending, overdue, done."
         }
-    return database.select_tasks(status)
+    return database.select_tasks(user, status)
 
 
-def get_task(task_id: int) -> dict:
+def get_task(user: int, task_id: int) -> dict:
     """Возвращает задачу по ID."""
     if task_id <= 0:
         return {"success": False, "error": "ID задачи должен быть положительным числом."}
 
-    task = database.select_task(task_id)
+    task = database.select_task(user, task_id)
     if task is None:
         return {"success": False, "error": "Задача не найдена."}
     return task
 
 
-def complete_task(task_id: int) -> dict:
+def complete_task(user: int, task_id: int) -> dict:
     """Отмечает задачу выполненной."""
     if task_id <= 0:
         return {"success": False, "error": "ID задачи должен быть положительным числом."}
 
-    task = database.select_task(task_id)
+    task = database.select_task(user, task_id)
     if task is None:
         return {"success": False, "error": "Задача не найдена."}
 
     if task["status"] == "done":
         return {"success": True, "message": f"Задача {task_id} уже выполнена."}
 
-    database.update_task_status(task_id, "done")
+    database.update_task_status(user, task_id, "done")
     return {
         "success": True,
         "message": f"Задача {task_id} отмечена выполненной."
     }
-
-
-def save_email_tasks(uid: str, tasks: list[dict]) -> dict:
-    """Проверяет и сохраняет задачи, извлечённые из письма."""
-    if not uid or not uid.isdigit():
-        return {"success": False, "error": "UID письма должен быть положительным числом."}
-    if not isinstance(tasks, list):
-        return {"success": False, "error": "Задачи должны передаваться списком."}
-
-    normalized_tasks = []
-    for index, task in enumerate(tasks):
-        if not isinstance(task, dict):
-            return {"success": False, "error": f"Задача №{index + 1} должна быть объектом."}
-
-        title = task.get("title")
-        if not isinstance(title, str) or not title.strip():
-            return {"success": False, "error": f"У задачи №{index + 1} отсутствует название."}
-
-        course = task.get("course", "")
-        description = task.get("description", "")
-        deadline_at = task.get("deadline_at", "")
-        if not all(isinstance(value, str) for value in (course, description, deadline_at)):
-            return {"success": False, "error": f"Некорректные поля у задачи №{index + 1}."}
-
-        normalized_tasks.append({
-            "title": title.strip(),
-            "course": course.strip(),
-            "description": description.strip(),
-            "deadline_at": deadline_at.strip()
-        })
-
-    processed_at = datetime.now(timezone.utc).isoformat()
-    return database.save_email_tasks(
-        uid=uid,
-        tasks=normalized_tasks,
-        processed_at=processed_at
-    )
 
 
 def filter_unprocessed_email_uids(uids: list[str]) -> list[str]:
@@ -178,8 +150,15 @@ def filter_unprocessed_email_uids(uids: list[str]) -> list[str]:
 
 # Напоминания и дедлайны -----------------------------------------------------
 
+def _valid_deadline(value: str) -> bool:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+    except ValueError:
+        return False
+
+
 def _parse_deadline(value: str | None) -> datetime | None:
-    """Разбирает ISO-8601. Дату без часового пояса считает местным временем ПК."""
+    """Разбирает ISO-8601. Дату без часового пояса считает местным временем проекта."""
     if not value or not isinstance(value, str):
         return None
 
@@ -189,16 +168,16 @@ def _parse_deadline(value: str | None) -> datetime | None:
         return None
 
     if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
+        parsed = parsed.replace(tzinfo=LOCAL_ZONE)
     return parsed.astimezone(timezone.utc)
 
 
 def _format_deadline(deadline_utc: datetime) -> str:
-    """Показывает дедлайн во временной зоне компьютера, где работает Hermes."""
-    return deadline_utc.astimezone().strftime("%d.%m.%Y в %H:%M")
+    """Показывает дедлайн во временной зоне проекта."""
+    return deadline_utc.astimezone(LOCAL_ZONE).strftime("%d.%m.%Y в %H:%M")
 
 
-def get_due_deadline_notifications(now: datetime | None = None) -> dict:
+def get_due_deadline_notifications(user: int, now: datetime | None = None) -> dict:
     """Обновляет просроченные статусы и возвращает ещё не отправленные уведомления.
 
     Напоминание выбирается по ближайшему актуальному интервалу:
@@ -206,12 +185,12 @@ def get_due_deadline_notifications(now: datetime | None = None) -> dict:
     от 0 до 1 часа — 1h. Поэтому при пропуске запуска старые напоминания
     не отправляются пачкой задним числом.
     """
-    current_utc = (now or datetime.now().astimezone()).astimezone(timezone.utc)
+    current_utc = (now or datetime.now().astimezone(LOCAL_ZONE)).astimezone(timezone.utc)
     notifications = []
     overdue_updated = 0
     skipped_deadlines = []
 
-    for task in database.select_tasks("all"):
+    for task in database.select_tasks(user, "all"):
         if task["status"] not in {"pending", "overdue"}:
             continue
 
@@ -230,7 +209,7 @@ def get_due_deadline_notifications(now: datetime | None = None) -> dict:
 
         if remaining <= timedelta(0):
             if task["status"] == "pending":
-                database.update_task_status(task["id"], "overdue")
+                database.update_task_status(user, task["id"], "overdue")
                 overdue_updated += 1
             reminder_type = "overdue"
             message = (
@@ -258,7 +237,7 @@ def get_due_deadline_notifications(now: datetime | None = None) -> dict:
         else:
             continue
 
-        if database.has_task_reminder(task["id"], reminder_type):
+        if database.has_task_reminder(user, task["id"], reminder_type):
             continue
 
         notifications.append({
@@ -275,13 +254,13 @@ def get_due_deadline_notifications(now: datetime | None = None) -> dict:
     }
 
 
-def build_daily_digest(now: datetime | None = None) -> dict:
+def build_daily_digest(user: int, now: datetime | None = None) -> dict:
     """Формирует текстовую HTML-сводку с группировкой задач для Telegram."""
-    current = now or datetime.now().astimezone()
+    current = now or datetime.now().astimezone(LOCAL_ZONE)
     if current.tzinfo is None:
-        current = current.astimezone()
+        current = current.replace(tzinfo=LOCAL_ZONE)
 
-    current_local = current.astimezone()
+    current_local = current.astimezone(LOCAL_ZONE)
     current_utc = current_local.astimezone(timezone.utc)
     today = current_local.date()
     week_end = today + timedelta(days=7)
@@ -290,10 +269,11 @@ def build_daily_digest(now: datetime | None = None) -> dict:
         "overdue": [],
         "today": [],
         "next_week": [],
+        "later": [],
         "no_deadline": []
     }
 
-    for task in database.select_tasks("all"):
+    for task in database.select_tasks(user, "all"):
         if task["status"] == "done":
             continue
 
@@ -302,15 +282,17 @@ def build_daily_digest(now: datetime | None = None) -> dict:
             groups["no_deadline"].append((task, None))
             continue
 
-        deadline_local = deadline_utc.astimezone()
+        deadline_local = deadline_utc.astimezone(LOCAL_ZONE)
         if task["status"] == "overdue" or deadline_utc <= current_utc:
             groups["overdue"].append((task, deadline_utc))
         elif deadline_local.date() == today:
             groups["today"].append((task, deadline_utc))
         elif today < deadline_local.date() <= week_end:
             groups["next_week"].append((task, deadline_utc))
+        else:
+            groups["later"].append((task, deadline_utc))
 
-    for key in ("overdue", "today", "next_week"):
+    for key in ("overdue", "today", "next_week", "later"):
         groups[key].sort(key=lambda item: (item[1], item[0]["id"]))
     groups["no_deadline"].sort(key=lambda item: item[0]["id"])
 
@@ -319,7 +301,7 @@ def build_daily_digest(now: datetime | None = None) -> dict:
     report_date = current_local.strftime("%d.%m.%Y")
 
     def format_deadline(deadline: datetime, group: str) -> str:
-        local = deadline.astimezone()
+        local = deadline.astimezone(LOCAL_ZONE)
         if group == "overdue":
             return f"просрочено: {local:%d.%m.%Y в %H:%M}"
         if group == "today":
@@ -332,6 +314,7 @@ def build_daily_digest(now: datetime | None = None) -> dict:
         ("overdue", "🔴 Просрочено"),
         ("today", "🟠 На сегодня"),
         ("next_week", "🟡 Ближайшие 7 дней"),
+        ("later", "🔵 Позже"),
         ("no_deadline", "⚪ Без срока")
     )
 
@@ -341,6 +324,7 @@ def build_daily_digest(now: datetime | None = None) -> dict:
         f"🔴 {counts['overdue']} просрочено  ·  "
         f"🟠 {counts['today']} сегодня  ·  "
         f"🟡 {counts['next_week']} за 7 дней  ·  "
+        f"🔵 {counts['later']} позже  ·  "
         f"⚪ {counts['no_deadline']} без срока"
     )
 

@@ -1,0 +1,4 @@
+name: uniflow_public
+version: 1.0.0
+description: Private Telegram deadlines and ICS for UniFlow
+provides_hooks: [pre_gateway_dispatch]

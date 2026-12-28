@@ -366,6 +366,10 @@ def calendar_send_ics(task: CalendarTask, channel: Literal["telegram", "email"],
     allowed = re.split(r"[,\s]+", _required_env("TELEGRAM_ALLOWED_USERS"))
     if not re.fullmatch(r"[0-9]+", to) or to not in allowed:
         raise ValueError("Укажите Telegram ID из TELEGRAM_ALLOWED_USERS.")
+    return _send_calendar_document(to, content)
+
+
+def _send_calendar_document(to: str, content: bytes) -> str:
     token = _required_env("TELEGRAM_BOT_TOKEN")
     try:
         response = requests.post(
