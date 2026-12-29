@@ -33,6 +33,63 @@ class TaskServerTests(IsolatedAsyncioTestCase):
         result = await self.client.call_tool(name, args)
         return json.loads(result.content[0].text)
 
+    async def test_clear_only_confirmed_personal_tasks(self):
+        db = server.database
+        for user in (101, 202):
+            db.register(user, False)
+            server.service.add_task(user, "test")
+            db.record_task_reminder(user, 1, "overdue", "2026-01-01")
+        snapshot = db.task_snapshot(101)
+        server.service.complete_task(101, 1)
+        server.service.add_task(101, "new")
+        self.assertIsNone(db.clear_tasks(101, snapshot))
+        self.assertEqual(len(db.select_tasks(101)), 2)
+        self.assertEqual(db.clear_tasks(101, db.task_snapshot(101)), 2)
+        self.assertFalse(db.subscriber(101)["notifications"])
+        self.assertEqual(db.select_tasks(101), [])
+        self.assertEqual(len(db.select_tasks(202)), 1)
+        self.assertTrue(db.has_task_reminder(202, 1, "overdue"))
+        with db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM task_reminders").fetchone()[0], 1)
+        self.assertEqual(server.service.add_task(101, "next")["task_id"], 1)
+        self.assertIsNone(db.clear_tasks(101, snapshot))
+
+    async def test_personal_numbers(self):
+        db = server.database
+        for owner in (101, 202):
+            db.register(owner)
+        for owner, number in [(101, 1), (101, 2), (101, 3), (202, 1), (101, 4), (202, 2)]:
+            result = server.service.add_task(owner, f"test-{owner}-{number}")
+            self.assertEqual(result["task_id"], number)
+            self.assertIn(f"№{number} · test-{owner}-{number}", result["message"])
+        guest = await self.enterAsyncContext(Client(server.private_server(202)))
+        self.assertEqual((await guest.call_tool("get_task", {"task_id": 1})).data["title"], "test-202-1")
+        self.assertFalse((await guest.call_tool("complete_task", {"task_id": 4})).data["success"])
+        await guest.call_tool("complete_task", {"task_id": 1})
+        self.assertEqual(db.select_task(101, 1)["status"], "pending")
+        self.assertEqual(db.select_task(202, 1)["status"], "done")
+        self.assertIn("№2 · test-202-2", (await guest.call_tool("get_daily_digest", {})).data["message"])
+        self.assertEqual(server.service.add_task(202, "next")["task_id"], 3)
+
+    async def test_personal_number_migration(self):
+        db = server.database
+        for owner in (101, 202):
+            db.register(owner)
+        with db.get_connection() as conn:
+            conn.execute("DROP INDEX tasks_personal_number")
+            conn.execute("ALTER TABLE tasks DROP COLUMN task_number")
+            conn.executemany("""INSERT INTO tasks(id,telegram_user_id,title,created_at)
+                VALUES(?,?,'test','2026-01-01')""", [(2,101),(5,202),(9,101)])
+            conn.execute("INSERT INTO task_reminders VALUES(5,'overdue','2026-01-02')")
+        db.init_database()
+        db.init_database()
+        self.assertEqual([r["id"] for r in db.select_tasks(101)], [2, 1])
+        self.assertTrue(db.has_task_reminder(202, 1, "overdue"))
+        self.assertFalse(db.has_task_reminder(101, 1, "overdue"))
+        self.assertTrue(db.record_task_reminder(101, 1, "overdue", "2026-01-02"))
+        with db.get_connection() as conn:
+            self.assertEqual(conn.execute("SELECT task_id FROM task_reminders ORDER BY task_id").fetchall()[0][0], 2)
+
     async def test_personal_priority(self):
         from datetime import datetime, timedelta
         due = (datetime.now(server.service.LOCAL_ZONE) + timedelta(days=3)).isoformat()
@@ -93,7 +150,7 @@ class TaskServerTests(IsolatedAsyncioTestCase):
         server.database.register(202)
         guest = await self.enterAsyncContext(Client(server.private_server(202)))
         names = {t.name for t in await guest.list_tools()}
-        self.assertEqual(names, {"add_task", "get_task", "list_tasks", "complete_task", "calendar_send_ics", "classify", "check_conflicts"})
+        self.assertEqual(names, {"get_daily_digest", "add_task", "get_task", "list_tasks", "complete_task", "calendar_send_ics", "classify", "check_conflicts"})
         key = (await self.call("add_task", title="secret"))["task_id"]
         for name in ("get_task", "complete_task"):
             result = await guest.call_tool(name, {"task_id": key})
@@ -101,6 +158,10 @@ class TaskServerTests(IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("get_task", task_id=key))["status"], "pending")
         await guest.call_tool("add_task", {"title": "guest"})
         self.assertEqual([t["title"] for t in server.database.select_tasks(202)], ["guest"])
+        digest = await guest.call_tool("get_daily_digest", {})
+        self.assertIn("guest", digest.data["message"])
+        self.assertNotIn("secret", digest.data["message"])
+        self.assertIsNone(server.database.subscriber(202)["last_digest"])
         forged = await guest.call_tool("list_tasks", {"user": 101}, raise_on_error=False)
         self.assertTrue(forged.is_error)
         with patch("uniflow.qternel_server._send_calendar_document") as send:

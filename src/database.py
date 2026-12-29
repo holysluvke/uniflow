@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import fcntl
 
 DB_DIR = Path(__file__).resolve().parents[1] / "data"
 DB_PATH = DB_DIR / "uniflow.db"
@@ -44,6 +45,15 @@ def init_database(*, reset_legacy=False):
         for name in ("task_type", "priority"):
             if name not in columns:
                 db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
+        # Keep tasks.id stable for reminder foreign keys. Only expose owner-local numbers.
+        if "task_number" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN task_number INTEGER CHECK(task_number > 0)")
+            db.execute("""WITH numbered AS MATERIALIZED (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY telegram_user_id ORDER BY id) AS n
+                FROM tasks)
+                UPDATE tasks SET task_number=numbered.n FROM numbered WHERE tasks.id=numbered.id""")
+        db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS tasks_personal_number
+            ON tasks(telegram_user_id,task_number)""")
         db.execute("CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(telegram_user_id,status,id)")
         db.execute("""CREATE TABLE IF NOT EXISTS task_reminders (
             task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -90,50 +100,85 @@ def digest_sent(user, day):
         db.execute("UPDATE users SET last_digest=? WHERE telegram_user_id=?", (day, user))
 
 
+@contextmanager
+def notification_lock():
+    # A scheduler run must finish before personal numbers can be reused.
+    with (DB_DIR / "notifications.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def task_snapshot(user):
+    with get_connection() as db:
+        return tuple(db.execute("""SELECT COUNT(*), MAX(id) FROM tasks
+            WHERE telegram_user_id=?""", (user,)).fetchone())
+
+
+def clear_tasks(user, snapshot):
+    """Delete only the confirmed list. Reminders cascade via the task foreign key."""
+    count, last_id = snapshot
+    with notification_lock(), get_connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current = db.execute("""SELECT COUNT(*), MAX(id) FROM tasks
+            WHERE telegram_user_id=?""", (user,)).fetchone()
+        if tuple(current) != (count, last_id):
+            return None
+        return db.execute("DELETE FROM tasks WHERE telegram_user_id=?", (user,)).rowcount
+
+
 def insert_task(user, title, course, description, deadline_at, created_at, task_type=None):
     with get_connection() as db:
+        # The number is allocated in the INSERT itself under SQLite's writer lock.
         return db.execute("""INSERT INTO tasks
-            (telegram_user_id,title,course,description,deadline_at,created_at,task_type)
-            VALUES (?,?,?,?,?,?,?)""", (user,title,course,description,deadline_at,created_at,task_type)).lastrowid
+            (telegram_user_id,title,course,description,deadline_at,created_at,task_type,task_number)
+            SELECT ?,?,?,?,?,?,?,COALESCE(MAX(task_number),0)+1 FROM tasks WHERE telegram_user_id=?
+            RETURNING task_number""",
+            (user,title,course,description,deadline_at,created_at,task_type,user)).fetchone()[0]
+
+
+def _personal_task(row):
+    task = dict(row)
+    task["id"] = task.pop("task_number")
+    return task
 
 
 def save_priorities(user, changes):
     if changes:
         with get_connection() as db:
             db.executemany("""UPDATE tasks SET priority=? WHERE telegram_user_id=?
-                AND id=? AND status!='done'""", [(value, user, key) for key, value in changes])
+                AND task_number=? AND status!='done'""", [(value, user, key) for key, value in changes])
 
 
 def select_tasks(user, status="all"):
     with get_connection() as db:
         rows = db.execute("""SELECT * FROM tasks WHERE telegram_user_id=?
-            AND (?='all' OR status=?) ORDER BY id DESC""", (user,status,status))
-        return [dict(row) for row in rows]
+            AND (?='all' OR status=?) ORDER BY task_number DESC""", (user,status,status))
+        return [_personal_task(row) for row in rows]
 
 
 def select_task(user, task_id):
     with get_connection() as db:
-        row = db.execute("SELECT * FROM tasks WHERE telegram_user_id=? AND id=?", (user,task_id)).fetchone()
-        return dict(row) if row else None
+        row = db.execute("SELECT * FROM tasks WHERE telegram_user_id=? AND task_number=?", (user,task_id)).fetchone()
+        return _personal_task(row) if row else None
 
 
 def update_task_status(user, task_id, status):
     with get_connection() as db:
         return bool(db.execute("""UPDATE tasks SET status=?,priority=NULL WHERE telegram_user_id=?
-            AND id=? AND status!='done'""", (status,user,task_id)).rowcount)
+            AND task_number=? AND status!='done'""", (status,user,task_id)).rowcount)
 
 
 def has_task_reminder(user, task_id, reminder_type):
     with get_connection() as db:
         return db.execute("""SELECT 1 FROM task_reminders r JOIN tasks t ON t.id=r.task_id
-            WHERE t.telegram_user_id=? AND task_id=? AND reminder_type=?""",
+            WHERE t.telegram_user_id=? AND t.task_number=? AND reminder_type=?""",
             (user,task_id,reminder_type)).fetchone() is not None
 
 
 def record_task_reminder(user, task_id, reminder_type, sent_at):
     with get_connection() as db:
         return bool(db.execute("""INSERT OR IGNORE INTO task_reminders
-            SELECT id,?,? FROM tasks WHERE telegram_user_id=? AND id=?""",
+            SELECT id,?,? FROM tasks WHERE telegram_user_id=? AND task_number=?""",
             (reminder_type,sent_at,user,task_id)).rowcount)
 
 

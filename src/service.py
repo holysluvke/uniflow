@@ -1,4 +1,5 @@
 import imaplib
+import ssl
 import email
 import os
 import html
@@ -30,7 +31,7 @@ def connect_to_mail():
     if not YANDEX_EMAIL or not YANDEX_APP_PASSWORD:
         raise ValueError("Не заданы настройки Яндекс.Почты в .env")
 
-    mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=30)
+    mail = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, ssl_context=ssl.create_default_context(), timeout=30)
     mail.login(YANDEX_EMAIL, YANDEX_APP_PASSWORD)
     return mail
 
@@ -238,7 +239,7 @@ def get_due_deadline_notifications(user: int, now: datetime | None = None) -> di
 
         remaining = deadline_utc - current_utc
         reminder_type = None
-        title = html.escape(task["title"])
+        title = f"№{task['id']} · " + html.escape(task["title"])
         course = html.escape(task.get("course") or "")
         course_line = f"\nДисциплина: {course}" if course else ""
         deadline_text = _format_deadline(deadline_utc)
@@ -378,10 +379,10 @@ def build_daily_digest(user: int, now: datetime | None = None) -> dict:
             continue
 
         lines = [f"<b>{heading} · {len(tasks)}</b>"]
-        for index, (task, deadline) in enumerate(tasks, start=1):
+        for task, deadline in tasks:
             title = html.escape((task.get("title") or "Без названия").strip())
             course = html.escape((task.get("course") or "").strip())
-            lines.append(f"{index}. <b>{title}</b>")
+            lines.append(f"№{task['id']} · <b>{title}</b>")
 
             details = []
             if course:
