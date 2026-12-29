@@ -49,18 +49,16 @@ async def check(tmp):
 
     def fake(messages, tools):
         assert {t["function"]["name"] for t in tools} == plugin.PUBLIC
-        if messages[-1]["role"] == "tool":
-            assert '"success": true' in messages[-1]["content"].lower().replace('":true','": true')
-            msg = SimpleNamespace(tool_calls=[], content="Добавлено")
-        else:
-            fn = SimpleNamespace(name="add_task", arguments='{"title":"private-test"}')
-            msg = SimpleNamespace(content="", tool_calls=[SimpleNamespace(id="1", function=fn)])
+        assert messages[-1]["role"] == "user"
+        fn = SimpleNamespace(name="add_task", arguments='{"title":"private-test","deadline_at":"2099-02-01T10:00:00+03:00"}')
+        msg = SimpleNamespace(content="", tool_calls=[SimpleNamespace(id="1", function=fn)])
         return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
 
     with patch("dotenv.dotenv_values", return_value={"TELEGRAM_HOME_CHANNEL":"111", "TELEGRAM_BOT_TOKEN":"mock"}), \
             patch.object(plugin, "generate", fake):
         assert plugin.SKIP in await dispatch(222, "добавь задачу")
-        assert "Добавлено" in send.call_args.args[1]
+        assert "Задача добавлена." in send.call_args.args[1]
+        assert "Начать до 31.01.2099" in send.call_args.args[1]
         assert plugin.SKIP in await dispatch(333, "/tasks")
         assert "Задач нет" in send.call_args.args[1]
         await dispatch(222, "/tasks")
@@ -85,6 +83,9 @@ async def check(tmp):
         assert plugin.SKIP not in await dispatch(111, "owner")
         assert plugin.db.subscriber(111)
         assert not plugin.db.select_tasks(111)
+        assert plugin.SKIP not in await dispatch(111, "проверь письма с дедлайнами")
+        assert plugin.SKIP in await dispatch(111, "добавь задачу")
+        assert "Начать до 31.01.2099" in send.call_args.args[1]
     print("Hermes dispatch, stdio MCP, commands and isolation OK")
 
 

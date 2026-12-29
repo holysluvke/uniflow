@@ -240,7 +240,7 @@ def _reserve_events(db, row, title, entries):
     return "ready", included, duplicates
 
 
-def finish(uid, status, body="", send=None, *, calendar=None):
+def finish(uid, status, body="", send=None, *, calendar=None, summary=None):
     duplicates = []
     attachment = None
     with transaction() as db:
@@ -263,6 +263,8 @@ def finish(uid, status, body="", send=None, *, calendar=None):
                 return {"sent": False, "status": "failed", "code": "unknown_delivery"}
             if included:
                 attachment = render(included)
+                if summary:
+                    body += "\n" + summary(included)
             else:
                 status = "duplicate"
                 body = "Здравствуйте!"

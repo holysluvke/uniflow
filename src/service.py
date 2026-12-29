@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 import database
+from uniflow.priority import CalendarTask, TaskType, evaluate, explain
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(BASE_DIR / ".env", interpolate=False)
@@ -75,7 +76,8 @@ def add_task(
     title: str,
     course: str = "",
     description: str = "",
-    deadline_at: str | None = None
+    deadline_at: str | None = None,
+    task_type: TaskType | None = None,
 ) -> dict:
     """Добавляет новую учебную задачу."""
     if not title or not title.strip():
@@ -92,13 +94,46 @@ def add_task(
         course=course.strip(),
         description=description.strip(),
         deadline_at=deadline_at,
+        task_type=task_type,
         created_at=created_at
     )
+    task = get_task(user, task_id)
     return {
         "success": True,
         "task_id": task_id,
-        "message": f"Задача '{title}' добавлена."
+        "classification": task["classification"],
+        "message": "Задача добавлена.\n" + task["message"]
     }
+
+
+def _classified(user, now=None):
+    current = now or datetime.now(LOCAL_ZONE)
+    rows = database.select_tasks(user)
+    active = []
+    for row in rows:
+        row["classification"] = None
+        due = _parse_deadline(row["deadline_at"])
+        if due and row["status"] != "done":
+            active.append((row, CalendarTask(title=row["title"], course=row["course"],
+                                           task_type=row["task_type"], deadline_at=due)))
+    changes = []
+    if active:
+        results = evaluate([task for _, task in active], current)
+        for (row, task), result in zip(active, results):
+            row["classification"] = result
+            if row["priority"] != result["priority"]:
+                row["priority"] = result["priority"]
+                changes.append((row["id"], row["priority"]))
+            if task.deadline_at <= current:
+                row["status"] = "overdue"
+    database.save_priorities(user, changes)
+    for row in rows:
+        due = _parse_deadline(row["deadline_at"])
+        when = _format_deadline(due) + " МСК" if due else "без срока"
+        status = "выполнена" if row["status"] == "done" else "открыта"
+        detail = explain(row["classification"]) if row["classification"] else status
+        row["message"] = f'№{row["id"]} · {row["title"]} — {when} · {detail}'
+    return rows
 
 
 def list_tasks(user: int, status: str = "all") -> list | dict:
@@ -109,7 +144,7 @@ def list_tasks(user: int, status: str = "all") -> list | dict:
             "success": False,
             "error": "Допустимые статусы: all, pending, overdue, done."
         }
-    return database.select_tasks(user, status)
+    return [t for t in _classified(user) if status == "all" or t["status"] == status]
 
 
 def get_task(user: int, task_id: int) -> dict:
@@ -117,7 +152,7 @@ def get_task(user: int, task_id: int) -> dict:
     if task_id <= 0:
         return {"success": False, "error": "ID задачи должен быть положительным числом."}
 
-    task = database.select_task(user, task_id)
+    task = next((t for t in _classified(user) if t["id"] == task_id), None)
     if task is None:
         return {"success": False, "error": "Задача не найдена."}
     return task
@@ -136,6 +171,7 @@ def complete_task(user: int, task_id: int) -> dict:
         return {"success": True, "message": f"Задача {task_id} уже выполнена."}
 
     database.update_task_status(user, task_id, "done")
+    _classified(user)
     return {
         "success": True,
         "message": f"Задача {task_id} отмечена выполненной."
@@ -246,6 +282,13 @@ def get_due_deadline_notifications(user: int, now: datetime | None = None) -> di
             "text": message
         })
 
+    if notifications:
+        by_id = {row["id"]: row for row in _classified(user, current_utc)}
+        for item in notifications:
+            result = by_id.get(item["task_id"], {}).get("classification")
+            if result:
+                item["text"] += "\n" + html.escape(explain(result))
+
     return {
         "success": True,
         "overdue_updated": overdue_updated,
@@ -273,7 +316,7 @@ def build_daily_digest(user: int, now: datetime | None = None) -> dict:
         "no_deadline": []
     }
 
-    for task in database.select_tasks(user, "all"):
+    for task in _classified(user, current_local):
         if task["status"] == "done":
             continue
 
@@ -345,6 +388,8 @@ def build_daily_digest(user: int, now: datetime | None = None) -> dict:
                 details.append(course)
             if deadline is not None:
                 details.append(format_deadline(deadline, key))
+            if task["classification"]:
+                details.append(html.escape(explain(task["classification"])))
             if details:
                 lines.append("   " + " · ".join(details))
 

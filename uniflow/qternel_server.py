@@ -27,7 +27,8 @@ import requests
 
 from . import event_dates, mail_state
 from icalendar import Calendar, Event
-from pydantic import AwareDatetime, BaseModel, ConfigDict, ValidationError, WithJsonSchema, field_validator
+from pydantic import ValidationError, WithJsonSchema
+from .priority import CalendarTask, calendar_summary
 
 from fastmcp import FastMCP
 
@@ -273,29 +274,6 @@ def _send_email(to: str, subject: str, body: str, calendar: bytes | None = None,
     return _json({"sent": True, "to": recipients, "subject": subject})
 
 
-class CalendarTask(BaseModel):
-    """Задача из docs/contracts.md. Неизвестные поля можно оставить null."""
-
-    model_config = ConfigDict(extra="forbid")
-    source_message_id: str | None = None
-    title: str | None = None
-    course: str | None = None
-    task_type: Literal["exam", "laboratory", "homework", "consultation", "other"] | None = None
-    description: str | None = None
-    deadline_at: AwareDatetime | None = None
-    event_start_at: AwareDatetime | None = None
-    event_end_at: AwareDatetime | None = None
-    status: Literal["open", "done"] | None = None
-
-    @field_validator("deadline_at", "event_start_at", "event_end_at", mode="before")
-    @classmethod
-    def check_iso(cls, value: Any) -> Any:
-        if value is not None and not isinstance(value, datetime):
-            if not isinstance(value, str) or not re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]", value):
-                raise ValueError("Укажите дату и время в ISO 8601 с часовым поясом.")
-        return value
-
-
 def _title(task: CalendarTask) -> str:
     return (task.title or "").strip() or (task.course or "").strip() or "Событие"
 
@@ -361,7 +339,7 @@ def calendar_send_ics(task: CalendarTask, channel: Literal["telegram", "email"],
     content = _calendar_bytes(task)
     if channel == "email":
         subject = " ".join((task.title or task.course or "").split()) or "Календарь"
-        return _send_email(to, subject, "Календарный файл во вложении.", content)
+        return _send_email(to, subject, "Календарный файл во вложении.\n" + calendar_summary(task), content)
 
     allowed = re.split(r"[,\s]+", _required_env("TELEGRAM_ALLOWED_USERS"))
     if not re.fullmatch(r"[0-9]+", to) or to not in allowed:
@@ -464,7 +442,8 @@ def email_reply_with_ics(uid: str, task: Annotated[dict[str, Any], WithJsonSchem
 
     body = "Здравствуйте!\n\nКалендарный файл по вашему письму во вложении."
     return _json(mail_state.finish(uid, "completed", body, send=_send_email,
-                                   calendar=(_title(data), entries, render)))
+                                   calendar=(_title(data), entries, render),
+                                   summary=lambda included: calendar_summary(data, included)))
 
 
 if __name__ == "__main__":

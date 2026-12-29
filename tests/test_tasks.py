@@ -33,6 +33,23 @@ class TaskServerTests(IsolatedAsyncioTestCase):
         result = await self.client.call_tool(name, args)
         return json.loads(result.content[0].text)
 
+    async def test_personal_priority(self):
+        from datetime import datetime, timedelta
+        due = (datetime.now(server.service.LOCAL_ZONE) + timedelta(days=3)).isoformat()
+        args = dict(title="Отчёт", deadline_at=due)
+        key = (await self.call("add_task", **args))["task_id"]
+        server.database.register(202)
+        for _ in range(2):
+            server.service.add_task(202, **args)
+        self.assertEqual((await self.call("get_task", task_id=key))["priority"], "normal")
+        await self.call("add_task", **args)
+        last = await self.call("add_task", **args)
+        self.assertTrue(last["classification"]["overload_detected"])
+        self.assertEqual(server.database.select_task(101, key)["priority"], "high")
+        self.assertIn("Рядом ещё минимум два дедлайна", server.service.build_daily_digest(101)["text"])
+        await self.call("complete_task", task_id=last["task_id"])
+        self.assertEqual(server.database.select_task(101, key)["priority"], "normal")
+
     async def test_lifecycle(self):
         invalid = await self.call("add_task", title="A", deadline_at="2028-01-05T10:00")
         self.assertFalse(invalid["success"])
@@ -76,7 +93,7 @@ class TaskServerTests(IsolatedAsyncioTestCase):
         server.database.register(202)
         guest = await self.enterAsyncContext(Client(server.private_server(202)))
         names = {t.name for t in await guest.list_tools()}
-        self.assertEqual(names, {"add_task", "get_task", "list_tasks", "complete_task", "calendar_send_ics"})
+        self.assertEqual(names, {"add_task", "get_task", "list_tasks", "complete_task", "calendar_send_ics", "classify", "check_conflicts"})
         key = (await self.call("add_task", title="secret"))["task_id"]
         for name in ("get_task", "complete_task"):
             result = await guest.call_tool(name, {"task_id": key})
