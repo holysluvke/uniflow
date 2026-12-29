@@ -276,6 +276,20 @@ def _send_telegram_message(text: str, chat_id: str = "", *, scheduled=False) -> 
     except (requests.RequestException, ValueError):
         return {"success": False, "error": "Ошибка соединения с Telegram."}
 
+@mcp.tool()
+def send_clip(rule: str) -> str:
+    """Отправить кружок преподавателя. rule берётся из ответа react."""
+    path = BASE_DIR / "clips" / f"{rule}.mp4"
+    if path not in (BASE_DIR / "clips").glob("*.mp4"):  # защита от чужих путей
+        return "Ролика нет, отправь фразу текстом"
+    with path.open("rb") as video:
+        response = requests.post(
+            f"{TELEGRAM_API}/bot{TELEGRAM_BOT_TOKEN}/sendVideoNote",
+            data={"chat_id": TELEGRAM_CHAT_ID},
+            files={"video_note": video},
+            timeout=60,
+        )
+    return "Отправлено" if response.ok else "Telegram не принял ролик"
 
 @mcp.tool()
 def send_message(text: str, chat_id: str = "") -> dict:

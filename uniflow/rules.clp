@@ -93,8 +93,15 @@
    (not (reply))
    => (answer truant "Отвратительно" TRUE FALSE))
 
+;   test проверяется один раз, при появлении фактов, поэтому ждём, пока посчитаны все очки
+(defrule count-finished
+   (declare (salience 90))   ; ниже правил с очками (100), выше реакций
+   (argument)
+   => (assert (counted)))
+
 (defrule give-up
    (declare (salience 40))
+   (counted)
    (student (overdue ?o))
    (test (>= (total) (need ?o)))
    (not (reply))
