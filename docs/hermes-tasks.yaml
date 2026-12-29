@@ -31,3 +31,16 @@ mcp_servers:
       - send_message
       - process_deadlines
       - send_daily_digest
+  uniflow_mail:
+    command: ${userHome}/uniflow/venv/bin/python
+    cwd: ${userHome}/uniflow
+    args: [-m, uniflow.qternel_server]
+    env:
+      MAIL_USERNAME: ${MAIL_USERNAME}
+      MAIL_PASSWORD: ${MAIL_PASSWORD}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TELEGRAM_ALLOWED_USERS: ${TELEGRAM_ALLOWED_USERS}
+  uniflow_rules:
+    command: ${userHome}/uniflow/venv/bin/python
+    args: [uniflow/rules_server.py]
+    cwd: ${userHome}/uniflow
