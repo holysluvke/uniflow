@@ -60,6 +60,4 @@ class PriorityServerTests(IsolatedAsyncioTestCase):
         async with Client(server) as client:
             result = await client.call_tool("classify", {"tasks":[{"deadline_at":"2001-01-01T12:00Z"}]})
             self.assertEqual(json.loads(result.content[0].text)[0]["priority"], "critical")
-            result = await client.call_tool("react", {"student":"test","argument":"sick",
-                                                      "missed_percent":30,"overdue":0})
-            self.assertEqual(result.data["rule"], "truant")
+            self.assertEqual({t.name for t in await client.list_tools()}, {"classify", "check_conflicts"})

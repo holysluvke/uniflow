@@ -13,5 +13,5 @@ try:
     print(json.dumps({"wakeAgent": scan()}))
 except Exception as exc:
     print("Ошибка проверки почты:", type(exc).__name__, file=sys.stderr)
-    print('{"wakeAgent":false}')
+    raise SystemExit(1)
 PY

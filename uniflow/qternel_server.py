@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import email
 import imaplib
+import ssl
 import json
 import os
 import re
@@ -61,7 +62,8 @@ def _mail_settings() -> dict[str, Any]:
 def _imap_login() -> tuple[imaplib.IMAP4_SSL, dict[str, Any]]:
     cfg = _mail_settings()
     try:
-        client = imaplib.IMAP4_SSL(cfg["imap_host"], cfg["imap_port"], timeout=30)
+        client = imaplib.IMAP4_SSL(cfg["imap_host"], cfg["imap_port"],
+                                   ssl_context=ssl.create_default_context(), timeout=30)
         client.login(cfg["username"], cfg["password"])
         status, _ = client.select(cfg["folder"], readonly=True)
         if status != "OK":
@@ -143,11 +145,12 @@ def email_test_connection() -> str:
 
     try:
         if cfg["smtp_port"] == 465:
-            smtp = smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], timeout=30)
+            smtp = smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"],
+                                     context=ssl.create_default_context(), timeout=30)
         else:
             smtp = smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=30)
             smtp.ehlo()
-            smtp.starttls()
+            smtp.starttls(context=ssl.create_default_context())
             smtp.ehlo()
         try:
             smtp.login(cfg["username"], cfg["password"])
@@ -257,11 +260,12 @@ def _send_email(to: str, subject: str, body: str, calendar: bytes | None = None,
 
     try:
         if cfg["smtp_port"] == 465:
-            smtp = smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], timeout=30)
+            smtp = smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"],
+                                     context=ssl.create_default_context(), timeout=30)
         else:
             smtp = smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=30)
             smtp.ehlo()
-            smtp.starttls()
+            smtp.starttls(context=ssl.create_default_context())
             smtp.ehlo()
         try:
             smtp.login(cfg["username"], cfg["password"])

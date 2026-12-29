@@ -1,6 +1,7 @@
 import email
+import html
+import re
 import argparse
-import fcntl
 import os
 import sys
 from email.utils import parseaddr
@@ -57,6 +58,13 @@ def bind_tasks(server, user):
     def list_tasks(status: str = "all") -> list | dict:
         """Задачи пользователя. Статусы: all, pending, overdue, done."""
         return service.list_tasks(user, status)
+
+    @server.tool()
+    def get_daily_digest() -> dict:
+        """Показать утреннюю сводку текущего пользователя за сегодня без повторной рассылки."""
+        digest = service.build_daily_digest(user)
+        message = html.unescape(re.sub(r"</?[bi]>", "", digest["text"]))
+        return {"message": message, "total": digest["total"]}
 
     @server.tool()
     def get_task(task_id: int) -> dict:
@@ -276,20 +284,6 @@ def _send_telegram_message(text: str, chat_id: str = "", *, scheduled=False) -> 
     except (requests.RequestException, ValueError):
         return {"success": False, "error": "Ошибка соединения с Telegram."}
 
-@mcp.tool()
-def send_clip(rule: str) -> str:
-    """Отправить кружок преподавателя. rule берётся из ответа react."""
-    path = BASE_DIR / "clips" / f"{rule}.mp4"
-    if path not in (BASE_DIR / "clips").glob("*.mp4"):  # защита от чужих путей
-        return "Ролика нет, отправь фразу текстом"
-    with path.open("rb") as video:
-        response = requests.post(
-            f"{TELEGRAM_API}/bot{TELEGRAM_BOT_TOKEN}/sendVideoNote",
-            data={"chat_id": TELEGRAM_CHAT_ID},
-            files={"video_note": video},
-            timeout=60,
-        )
-    return "Отправлено" if response.ok else "Telegram не принял ролик"
 
 @mcp.tool()
 def send_message(text: str, chat_id: str = "") -> dict:
@@ -338,8 +332,7 @@ def dispatch(*, digest=False, everyone=False):
 
 def bind_notifications(server, everyone=False):
     def locked(digest):
-        with (database.DB_DIR / "notifications.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with database.notification_lock():
             return dispatch(digest=digest, everyone=everyone)
 
     @server.tool()
